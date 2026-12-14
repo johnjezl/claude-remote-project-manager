@@ -296,7 +296,7 @@ async function api(method, path, body) {
   let data = {};
   try { data = await r.json(); } catch {}
   if (r.status === 401) { token = ""; store.del("crpm-token"); renderLogin(data.error); throw new Error("not logged in"); }
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  if (!r.ok) { const err = new Error(data.error || `HTTP ${r.status}`); err.code = data.code; throw err; }
   return data;
 }
 
@@ -385,7 +385,7 @@ function sessionRow(s, project) {
     if (!await confirmBox(s.remote ? "Restart session?" : "Connect to Remote Control?", body,
       force ? "Restart anyway" : (s.remote ? "Restart" : "Connect"))) return;
     act("s:" + s.key, s.remote ? "Restarting…" : "Connecting…",
-      () => api("POST", `/api/sessions/${encodeURIComponent(s.key)}/restart`, { force }));
+      () => api("POST", `/api/sessions/${encodeURIComponent(s.handle)}/restart`, { force }));
   };
   return h("div", { class: "sess" },
     h("span", { class: "dot " + (s.remote ? s.status : "local"), title: s.remote ? s.status : "local only" }),
@@ -481,13 +481,15 @@ function keptLine(c) {
   const dirty = c.dirty == null ? "" : c.dirty ? ` (${c.dirty} uncommitted file${c.dirty > 1 ? "s" : ""})` : " (no uncommitted changes)";
   return `Kept: its conversation, if it has one (claude --resume ${c.conversation}), and ${where}${dirty}.`;
 }
-async function endSession(s) {
+async function endSession(s, note) {
   const label = s.name || s.key;
+  const url = `/api/sessions/${encodeURIComponent(s.handle)}/end`;   // this exact process
   let c;
-  try { c = await api("GET", `/api/sessions/${encodeURIComponent(s.key)}/end`); }
+  try { c = await api("GET", url); }
   catch (e) { if (token) toast(e.message, true); return; }
   if (c.self) { toast("The dashboard runs inside that session; end it from somewhere else.", true); return; }
   const body = [`Stops “${label}” and the processes it started, such as MCP servers and shells.`];
+  if (note) body.unshift(h("p", { class: "warnline", style: "margin:0;font-weight:600", text: note }));
   if (c.job_commands.length) body.push(h("div", {},
     h("p", { class: "warnline", style: "margin:0 0 6px", text: `It is running ${c.job_commands.length} job${c.job_commands.length > 1 ? "s" : ""}, which will be stopped:` }),
     h("pre", { class: "screen jobs", text: c.job_commands.join("\n") })));
@@ -496,10 +498,21 @@ async function endSession(s) {
   if (c.remote && c.kind === "spawned") body.push("If it gets a message from the app, its project's server starts it again.");
   const force = !!c.blocked;
   if (!await confirmBox("End session?", body, force ? "End anyway" : "End session")) return;
-  act("e:" + s.key, "Ending…", () => api("POST", `/api/sessions/${encodeURIComponent(s.key)}/end`, { force }));
+  // If it got busy while the dialog was open, the server refuses without force: show the new
+  // state and ask again, rather than forcing something the user never saw as busy.
+  let changed = false;
+  await act("e:" + s.handle, "Ending…", async () => {
+    try { return await api("POST", url, { force }); }
+    catch (e) {
+      if (e.code !== "not_idle" || force) throw e;
+      changed = true;
+      return { message: "Not ended: it's no longer idle." };
+    }
+  });
+  if (changed) endSession(s, "It changed while you were confirming:");
 }
 
-let cleanRows = [];
+let cleanRows = [], cleanGen = 0;   // cleanGen: only the latest load may fill the list
 function cleanCount() {
   const n = cleanRows.filter((r) => r.box.checked).length;
   $("clCount").textContent = `${n} of ${cleanRows.length} selected`;
@@ -509,18 +522,22 @@ function cleanCount() {
   $("clGo").replaceChildren(n ? `End ${n} session${n > 1 ? "s" : ""}` : "End sessions");
 }
 async function openCleanup() {
+  const gen = ++cleanGen;
   cleanRows = [];
   $("clList").replaceChildren(h("div", { class: "empty", style: "padding:12px", text: "Loading…" }));
   $("clResult").replaceChildren();
   $("clGo").hidden = false;
   if (!$("cleanDlg").open) $("cleanDlg").showModal();
+  cleanCount();
   let list;
   try { list = (await api("GET", "/api/cleanup")).sessions; }
-  catch (e) { $("clList").replaceChildren(h("div", { class: "result err", text: e.message })); return; }
+  catch (e) { if (gen === cleanGen) $("clList").replaceChildren(h("div", { class: "result err", text: e.message })); return; }
+  if (gen !== cleanGen) return;   // the dialog was reopened while this loaded; a newer load owns it
+  cleanRows = [];
   if (!list.length) { $("clList").replaceChildren(h("div", { class: "empty", style: "padding:12px", text: "Nothing to clean up." })); cleanCount(); return; }
   $("clList").replaceChildren(...list.map((c) => {
     const box = h("input", { type: "checkbox", checked: !!c.suggested, onchange: cleanCount });
-    cleanRows.push({ key: c.key, box });
+    cleanRows.push({ key: c.handle, box });
     const where = c.worktree ? "worktree " + c.worktree : (c.folder && c.folder !== "." ? c.folder : "project folder");
     return h("label", { class: "clrow" }, box,
       h("div", { class: "sinfo" },
