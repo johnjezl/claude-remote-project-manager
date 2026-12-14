@@ -446,7 +446,11 @@ class Manager:
         self.registry = load_registry(self.cfg)
         boot = boot_id()
         if boot not in self.registry["boots"]:  # first start in this boot
-            cut = sum(r.waiting for r in reconnect_candidates(self.cfg))
+            try:
+                cut = sum(r.waiting for r in reconnect_candidates(self.cfg))
+            except Exception:  # only a hint: never keep the daemon from starting
+                log.exception("could not count the sessions the restart interrupted")
+                cut = 0
             if cut:
                 log.info("%d session(s) were running when the machine restarted; bring them back with "
                          "`crpm reconnect --all` (or Reconnect all in the dashboard)", cut)
@@ -1394,6 +1398,8 @@ def load_registry(cfg: dict) -> dict:
     try:
         d = json.loads(registry_path(cfg).read_text())
         if isinstance(d.get("sessions"), dict) and isinstance(d.get("boots"), dict):
+            d["sessions"] = {k: e for k, e in d["sessions"].items() if valid_entry(k, e)}
+            d["boots"] = {b: t for b, t in d["boots"].items() if isinstance(t, (int, float))}
             stopped = d.get("stopped")
             d["stopped"] = {b: v for b, v in (stopped if isinstance(stopped, dict) else {}).items()
                             if isinstance(v, dict) and "at" in v}
@@ -1401,6 +1407,14 @@ def load_registry(cfg: dict) -> dict:
     except (OSError, ValueError, AttributeError):
         pass
     return {"sessions": {}, "boots": {}, "stopped": {}}
+
+
+def valid_entry(sid, e) -> bool:
+    """A registry entry with the fields the readers rely on (a hand-edited or damaged one is dropped)."""
+    num = (int, float)
+    return isinstance(e, dict) and e.get("session_id") == sid and isinstance(e.get("cwd"), str) \
+        and isinstance(e.get("kind"), str) and isinstance(e.get("last_seen"), num) \
+        and isinstance(e.get("first_seen", 0), num) and isinstance(e.get("ended_at") or 0, num)
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -1493,8 +1507,11 @@ def launch_flags(argv: list[str]) -> dict:
     return {"args": args, "rc_name": rc_name}
 
 
-def track_sessions(cfg: dict, reg: dict, live: list[LiveSession]) -> bool:
-    """Update the registry from the sessions running now. True if anything but timestamps changed."""
+def track_sessions(cfg: dict, reg: dict, live: list[LiveSession],
+                   shutting_down=lambda: system_state() == "stopping") -> bool:
+    """Update the registry from the sessions running now. True if anything but timestamps changed.
+    Sessions that go away once shutdown has begun are not marked ended: the shutdown ended them
+    (login sessions can be stopped well before the daemon is)."""
     now, boot = time.time(), boot_id()
     sessions: dict[str, dict] = reg["sessions"]
     before = {k: (e.get("conversation"), e.get("boot"), e.get("ended_at") is None) for k, e in sessions.items()}
@@ -1510,8 +1527,10 @@ def track_sessions(cfg: dict, reg: dict, live: list[LiveSession]) -> bool:
                  project=session_project(cfg, s) or "", tmux=s.tmux, boot=boot, last_seen=now, ended_at=None)
         if s.kind == "terminal":
             e["flags"] = launch_flags(proc_argv(s.pid))
-    for sid, e in sessions.items():
-        if sid not in seen and e.get("boot") == boot and e.get("ended_at") is None:
+    gone = [e for sid, e in sessions.items()
+            if sid not in seen and e.get("boot") == boot and e.get("ended_at") is None]
+    if gone and not shutting_down():  # only asks systemctl when a session just went away
+        for e in gone:
             e["ended_at"] = now
     for sid in [k for k, e in sessions.items() if now - e.get("last_seen", 0) > REGISTRY_KEEP]:
         del sessions[sid]
@@ -1580,17 +1599,19 @@ def last_restart(reg: dict, boot: str) -> tuple[str, float] | None:
         if prev is None:
             return None
     stop = reg.get("stopped", {}).get(prev)
-    last = stop["at"] if stop else reg["boots"][prev]  # no stop recorded: power loss or crash
-    if end is None:
-        # Nothing confirms that `prev` was the boot right before this one; the daemon may have missed
-        # one. Only trust it if this boot started soon after the daemon's last look at `prev`.
-        start = boot_time()
-        if start is None or not -60 <= start - last <= BOOT_GAP:
-            return None
-    if not stop:
-        return prev, last  # watched it to the end
-    part_of_shutdown = end - stop["at"] <= STOP_NEAR_END if end is not None else stop.get("shutdown", True)
-    return (prev, stop["at"]) if part_of_shutdown else None
+    last = stop["at"] if stop else reg["boots"][prev]  # no stop recorded: power loss, crash or SIGKILL
+    if end is not None:
+        # The daemon must have watched until the boot ended. If it stopped, or died without recording
+        # a stop, well before then, sessions could have ended unseen.
+        return (prev, last) if end - last <= STOP_NEAR_END else None
+    # Nothing confirms that `prev` was the boot right before this one; the daemon may have missed
+    # one. Only trust it if this boot started soon after the daemon's last look at `prev`.
+    start = boot_time()
+    if start is None or not -60 <= start - last <= BOOT_GAP:
+        return None
+    if stop and not stop.get("shutdown", True):
+        return None  # stopped while the machine stayed up
+    return prev, last
 
 
 def interrupted(reg: dict, e: dict, boot: str) -> bool:
@@ -1605,11 +1626,16 @@ def system_stopping() -> bool:
     """Is the machine shutting down? Only used if the journal can't tell afterwards. Anything but
     a clear "the system is up" counts as shutting down: offering a session that was closed is easier
     to undo (Dismiss) than not offering one that was running."""
+    return system_state() not in ("running", "degraded", "starting", "initializing", "maintenance")
+
+
+def system_state() -> str:
+    """`systemctl is-system-running`: "stopping" once shutdown has begun; "" if it can't say."""
     try:
         r = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=3)
-        return r.stdout.strip() not in ("running", "degraded", "starting", "initializing", "maintenance")
+        return r.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
-        return True
+        return ""
 
 
 def resume_terminal(cfg: dict, e: dict) -> str:
@@ -1630,15 +1656,20 @@ def resume_terminal(cfg: dict, e: dict) -> str:
     return launch_detached(cfg, tmux, cwd, shlex.join(argv), f"{e.get('name') or sid} ({sid})")
 
 
-def reconnect(cfg: dict, session_id: str) -> str:
-    """Bring a stopped session back on Remote Control, whatever kind it was. Records a failure,
-    so `reconnect --all` and the dashboard stop counting it as waiting."""
+def valid_sid(session_id: str) -> str:
     short = short_id(session_id)
     if not re.fullmatch(r"[A-Za-z0-9]+", short):
         raise CrpmError(f"not a session ID: {session_id}")
-    sid = f"session_{short}"
+    return f"session_{short}"
+
+
+def reconnect(cfg: dict, session_id: str, worktree: Path | None = None) -> str:
+    """Bring a stopped session back on Remote Control, whatever kind it was. `worktree`: its spawned
+    worktree, if known (it may be outside projects_dir). Records a failure, so `reconnect --all`
+    and the dashboard stop counting it as waiting."""
+    sid = valid_sid(session_id)
     try:
-        return _reconnect(cfg, sid)
+        return _reconnect(cfg, sid, worktree)
     except Exception as err:
         if not isinstance(err, AlreadyRunning) and known_session(cfg, sid):  # not for a mistyped ID
             try:
@@ -1654,10 +1685,10 @@ def known_session(cfg: dict, sid: str) -> bool:
         any(cfg["projects_dir"].glob(f"*/.claude/worktrees/bridge-cse_{short_id(sid)}"))
 
 
-def _reconnect(cfg: dict, sid: str) -> str:
+def _reconnect(cfg: dict, sid: str, worktree: Path | None = None) -> str:
     e = load_registry(cfg)["sessions"].get(sid)
     if not e:
-        return reconnect_session(cfg, find_bridge_worktree(cfg, sid), sid)
+        return reconnect_session(cfg, worktree or find_bridge_worktree(cfg, sid), sid)
     cwd = Path(e["cwd"])
     if not cwd.is_dir():
         raise CrpmError(f"it ran in {cwd}, which no longer exists")
@@ -1699,7 +1730,10 @@ def dismiss(cfg: dict, session_ids: list[str] | None = None) -> list[str]:
     if session_ids is None:
         sids = [r.session_id for r in reconnect_candidates(cfg) if r.interrupted]
     else:
-        sids = [f"session_{short_id(i)}" for i in session_ids]
+        sids = [valid_sid(i) for i in session_ids]
+        unknown = [s for s in sids if not known_session(cfg, s)]
+        if unknown:
+            raise CrpmError(f"no such session: {', '.join(unknown)} (see crpm reconnect --list)")
     if sids:
         mark_reconnect(cfg, sids, dismissed=True)
     return sids
@@ -1729,6 +1763,9 @@ def cmd_restart(cfg: dict, a) -> int:
 
 
 def cmd_reconnect(cfg: dict, a) -> int:
+    if a.dismiss and (a.all or a.list or a.dry_run):
+        raise CrpmError("--dismiss takes a session ID or nothing (every interrupted session); "
+                        "to see what it would dismiss, use --all --dry-run")
     if a.dry_run and not a.all:
         raise CrpmError("--dry-run only goes with --all (to see everything, use --list)")
     if a.session_id and (a.all or a.list):
@@ -1777,7 +1814,7 @@ def cmd_reconnect(cfg: dict, a) -> int:
         return 0
     found = bridge_worktree(Path.cwd())
     if found:
-        print(reconnect(cfg, found[1]))
+        print(reconnect(cfg, found[1], found[0]))
         return 0
     here = sessions_here(reconnect_candidates(cfg), Path.cwd())
     if len(here) == 1:
@@ -1788,12 +1825,19 @@ def cmd_reconnect(cfg: dict, a) -> int:
 
 
 def sessions_here(found: list[Reconnectable], cwd: Path) -> list[Reconnectable]:
-    """The sessions that ran in `cwd` or the nearest folder above it that any session ran in."""
+    """The sessions that ran in `cwd`, or else in the root of the git checkout or worktree `cwd` is in.
+    Never a folder further up: a session that ran in ~ isn't one that ran in ~/notes."""
     cwd = cwd.resolve()
-    hits = [(len(p.parts), r) for r in found
-            for p in [Path(r.worktree).resolve()] if p == cwd or p in cwd.parents]
-    deepest = max((n for n, _ in hits), default=0)
-    return [r for n, r in hits if n == deepest]
+    ran = [(Path(r.worktree).resolve(), r) for r in found]
+    here = [r for p, r in ran if p == cwd]
+    if here:
+        return here
+    try:
+        top = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        top = ""
+    return [r for p, r in ran if top and p == Path(top).resolve()]
 
 
 def ago(t: float) -> str:
