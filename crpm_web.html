@@ -141,6 +141,19 @@ pre.screen {
 .toast { padding: 10px 14px; border-radius: 10px; background: var(--text); color: var(--bg); font-size: 14px;
   white-space: pre-wrap; overflow-wrap: anywhere; box-shadow: 0 6px 20px rgba(0,0,0,.2); cursor: pointer; }
 .toast.err { background: var(--bad); color: #fff; }
+.notice { margin: 12px 0 0; padding: 9px 12px; border-radius: var(--radius); background: var(--panel);
+  border: 1px solid var(--border); display: flex; align-items: center; gap: 10px; font-size: 13.5px; }
+.notice span { flex: 1; color: var(--muted); }
+.cllist { border: 1px solid var(--border); border-radius: 8px; max-height: 50dvh; overflow: auto; }
+.clrow { display: flex; gap: 10px; align-items: flex-start; padding: 9px 12px; border-top: 1px solid var(--border); cursor: pointer; }
+.clrow:first-child { border-top: 0; }
+.dlg label.clrow { flex-direction: row; gap: 10px; font-size: inherit; font-weight: 400; }
+.clrow input { width: auto; margin-top: 3px; flex: none; }
+.clbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.clbar label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 500; font-size: 13px; }
+.clbar label.check input { width: auto; }
+.warnline { color: var(--warn); }
+pre.jobs { max-height: 22dvh; white-space: pre-wrap; word-break: break-all; }
 .login { max-width: 420px; margin: 12vh auto 0; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; }
 @media (max-width: 560px) {
   .hide-sm { display: none; }
@@ -195,6 +208,25 @@ pre.screen {
       <button value="yes" class="primary" id="cfYes">Confirm</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="cleanDlg" class="wide">
+  <div class="dlg">
+    <h2>Clean up sessions</h2>
+    <div class="hint">These sessions run on this machine but aren't on Remote Control, and are idle with nothing
+      running. They're usually ones you archived in the app. Ending them frees their memory; their conversations
+      (<code>claude --resume</code>) and worktrees are kept. Sessions that are busy or running jobs aren't listed.</div>
+    <div class="clbar">
+      <label class="check"><input type="checkbox" id="clAll"> Select all</label>
+      <span class="hint" id="clCount"></span>
+    </div>
+    <div class="cllist" id="clList"></div>
+    <div id="clResult"></div>
+    <div class="row">
+      <button type="button" id="clClose">Close</button>
+      <button type="button" class="primary" id="clGo">End sessions</button>
+    </div>
+  </div>
 </dialog>
 
 <script>
@@ -363,7 +395,8 @@ function sessionRow(s, project) {
             copyBtn(s.conversation, "conversation ID"))),
     h("div", { class: "sact" },
       s.url ? h("a", { class: "btn small", href: s.url, target: "_blank", rel: "noopener noreferrer", text: "Open" }) : null,
-      btn("s:" + s.key, s.remote ? "Restart" : "Connect", restart, "small")));
+      btn("s:" + s.key, s.remote ? "Restart" : "Connect", restart, "small"),
+      btn("e:" + s.key, "End", () => endSession(s), "small danger")));
 }
 
 function projectCard(p) {
@@ -439,6 +472,84 @@ async function restartServer(p) {
   if (await confirmBox(`Restart ${p.name}'s server?`, body, "Restart server"))
     act("r:" + p.name, "Restarting…", () => api("POST", `/api/projects/${encodeURIComponent(p.name)}/restart`));
 }
+
+function keptLine(c) {
+  const where = c.worktree ? "worktree " + c.worktree : (c.folder && c.folder !== "." ? c.folder : "its folder");
+  const dirty = c.dirty == null ? "" : c.dirty ? ` (${c.dirty} uncommitted file${c.dirty > 1 ? "s" : ""})` : " (no uncommitted changes)";
+  return `Kept: its conversation, if it has one (claude --resume ${c.conversation}), and ${where}${dirty}.`;
+}
+async function endSession(s) {
+  const label = s.name || s.key;
+  let c;
+  try { c = await api("GET", `/api/sessions/${encodeURIComponent(s.key)}/end`); }
+  catch (e) { if (token) toast(e.message, true); return; }
+  if (c.self) { toast("The dashboard runs inside that session; end it from somewhere else.", true); return; }
+  const body = [`Stops “${label}” and the processes it started, such as MCP servers and shells.`];
+  if (c.job_commands.length) body.push(h("div", {},
+    h("p", { class: "warnline", style: "margin:0 0 6px", text: `It is running ${c.job_commands.length} job${c.job_commands.length > 1 ? "s" : ""}, which will be stopped:` }),
+    h("pre", { class: "screen jobs", text: c.job_commands.join("\n") })));
+  else if (c.status !== "idle") body.push(h("p", { class: "warnline", style: "margin:0", text: `It is ${c.status} right now; ending it interrupts that.` }));
+  body.push(keptLine(c));
+  if (c.remote && c.kind === "spawned") body.push("If it gets a message from the app, its project's server starts it again.");
+  const force = !!c.blocked;
+  if (!await confirmBox("End session?", body, force ? "End anyway" : "End session")) return;
+  act("e:" + s.key, "Ending…", () => api("POST", `/api/sessions/${encodeURIComponent(s.key)}/end`, { force }));
+}
+
+let cleanRows = [];
+function cleanCount() {
+  const n = cleanRows.filter((r) => r.box.checked).length;
+  $("clCount").textContent = `${n} of ${cleanRows.length} selected`;
+  $("clAll").checked = n === cleanRows.length && n > 0;
+  $("clAll").indeterminate = n > 0 && n < cleanRows.length;
+  $("clGo").disabled = !n;
+  $("clGo").replaceChildren(n ? `End ${n} session${n > 1 ? "s" : ""}` : "End sessions");
+}
+async function openCleanup() {
+  cleanRows = [];
+  $("clList").replaceChildren(h("div", { class: "empty", style: "padding:12px", text: "Loading…" }));
+  $("clResult").replaceChildren();
+  $("clGo").hidden = false;
+  if (!$("cleanDlg").open) $("cleanDlg").showModal();
+  let list;
+  try { list = (await api("GET", "/api/cleanup")).sessions; }
+  catch (e) { $("clList").replaceChildren(h("div", { class: "result err", text: e.message })); return; }
+  if (!list.length) { $("clList").replaceChildren(h("div", { class: "empty", style: "padding:12px", text: "Nothing to clean up." })); cleanCount(); return; }
+  $("clList").replaceChildren(...list.map((c) => {
+    const box = h("input", { type: "checkbox", checked: true, onchange: cleanCount });
+    cleanRows.push({ key: c.key, box });
+    const where = c.worktree ? "worktree " + c.worktree : (c.folder && c.folder !== "." ? c.folder : "project folder");
+    return h("label", { class: "clrow" }, box,
+      h("div", { class: "sinfo" },
+        h("div", { class: "sname", text: c.name || c.key }),
+        h("div", { class: "ssub" },
+          [c.project || "outside projects", where, "last active " + ago(c.last_active)].join(" · "),
+          c.dirty ? h("span", { class: "warnline", text: ` · ${c.dirty} uncommitted (kept)` }) : null),
+        h("div", { class: "sid" }, h("code", { text: c.conversation }))));
+  }));
+  cleanCount();
+}
+$("clAll").onchange = () => { cleanRows.forEach((r) => { r.box.checked = $("clAll").checked; }); cleanCount(); };
+$("clClose").onclick = () => $("cleanDlg").close();
+$("clGo").onclick = async () => {
+  const keys = cleanRows.filter((r) => r.box.checked).map((r) => r.key);
+  if (!keys.length) return;
+  $("clGo").disabled = true;
+  $("clGo").replaceChildren(h("span", { class: "spin" }), `Ending ${keys.length}…`);
+  try {
+    const results = (await api("POST", "/api/sessions/end", { keys })).results;
+    const failed = results.filter((r) => !r.ok);
+    $("clResult").replaceChildren(h("div", { class: failed.length ? "result err" : "result",
+      text: `Ended ${results.length - failed.length} of ${results.length}.` +
+        (failed.length ? "\n" + failed.map((r) => r.message).join("\n") : "") }));
+    $("clGo").hidden = true;
+    cleanRows.forEach((r) => { r.box.disabled = true; });
+    refresh();
+  } catch (e) {
+    $("clResult").replaceChildren(h("div", { class: "result err", text: e.message }));
+    cleanCount();
+  }
+};
 
 let screenProject = "";
 async function showScreen(name) {
@@ -544,6 +655,9 @@ function render() {
       h("div", { class: "tools" }, filterInput,
         h("button", { class: "primary", disabled: !state, onclick: () => openNew(), text: "New session" }))),
     loadError ? h("div", { class: "banner", text: "Can't reach crpm: " + loadError }) : null,
+    state && state.cleanup ? h("div", { class: "notice" },
+      h("span", { text: `${state.cleanup} idle session${state.cleanup > 1 ? "s aren't" : " isn't"} on Remote Control (usually archived in the app) but still running here.` }),
+      h("button", { class: "small", onclick: openCleanup, text: "Clean up…" })) : null,
     !state ? h("div", { class: "empty", style: "padding:24px 0", text: loadError ? "" : "Loading…" }) : [
       active.length ? h("div", { class: "section-title", text: "Active" }) : null,
       h("div", { class: "list" }, active.map(projectCard)),
