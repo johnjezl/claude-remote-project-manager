@@ -215,7 +215,9 @@ pre.jobs { max-height: 22dvh; white-space: pre-wrap; word-break: break-all; }
     <h2>Clean up sessions</h2>
     <div class="hint">These sessions run on this machine but aren't on Remote Control, and are idle with nothing
       running. They're usually ones you archived in the app. Ending them frees their memory; their conversations
-      (<code>claude --resume</code>) and worktrees are kept. Sessions that are busy or running jobs aren't listed.</div>
+      (<code>claude --resume</code>) and worktrees are kept. Sessions that are busy or running jobs aren't listed.
+      A live session that dropped off Remote Control looks the same, so only sessions idle for over a day
+      start selected.</div>
     <div class="clbar">
       <label class="check"><input type="checkbox" id="clAll"> Select all</label>
       <span class="hint" id="clCount"></span>
@@ -354,6 +356,7 @@ function serverBadge(p) {
 const needsTrust = (p) => p.server && p.server.state === "WAITING FOR TRUST PROMPT";
 const attention = (p) => needsTrust(p) || (p.server && p.server.dead);
 function ago(ts) {
+  if (!ts) return "at an unknown time";
   const s = Math.max(0, Date.now() / 1000 - ts);
   if (s < 90) return "just now";
   if (s < 5400) return Math.round(s / 60) + " min ago";
@@ -516,7 +519,7 @@ async function openCleanup() {
   catch (e) { $("clList").replaceChildren(h("div", { class: "result err", text: e.message })); return; }
   if (!list.length) { $("clList").replaceChildren(h("div", { class: "empty", style: "padding:12px", text: "Nothing to clean up." })); cleanCount(); return; }
   $("clList").replaceChildren(...list.map((c) => {
-    const box = h("input", { type: "checkbox", checked: true, onchange: cleanCount });
+    const box = h("input", { type: "checkbox", checked: !!c.suggested, onchange: cleanCount });
     cleanRows.push({ key: c.key, box });
     const where = c.worktree ? "worktree " + c.worktree : (c.folder && c.folder !== "." ? c.folder : "project folder");
     return h("label", { class: "clrow" }, box,
@@ -525,6 +528,7 @@ async function openCleanup() {
         h("div", { class: "ssub" },
           [c.project || "outside projects", where, "last active " + ago(c.last_active)].join(" · "),
           c.dirty ? h("span", { class: "warnline", text: ` · ${c.dirty} uncommitted (kept)` }) : null),
+        c.recent ? h("div", { class: "ssub warnline", text: "⚠ Active in the last hour: it may still be in use." }) : null,
         h("div", { class: "sid" }, h("code", { text: c.conversation }))));
   }));
   cleanCount();

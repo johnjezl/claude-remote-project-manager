@@ -724,6 +724,14 @@ def proc_ppid(pid: int) -> int:
         return 0
 
 
+def epoch_ms(value) -> float:
+    """A session record's millisecond timestamp, or 0 if it's missing or not a number."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def live_sessions(include_local: bool = False) -> list[LiveSession]:
     """Running Remote Control sessions (plus local-only ones with include_local), from Claude
     Code's per-process session records."""
@@ -739,7 +747,7 @@ def live_sessions(include_local: bool = False) -> list[LiveSession]:
                 or proc_start(pid) != str(d.get("procStart")):
             continue  # not a session we list, or the process is gone (or its PID was reused)
         ppid = proc_ppid(pid)
-        updated = max(float(d.get(k) or 0) for k in ("updatedAt", "statusUpdatedAt", "startedAt")) / 1000
+        updated = max(epoch_ms(d.get(k)) for k in ("updatedAt", "statusUpdatedAt", "startedAt")) / 1000
         out.append(LiveSession(pid, sid, conv, cwd, d.get("status", "?"), ppid, proc_argv(ppid),
                                str(d.get("name") or ""), str(d.get("tmux") or "").split(":")[0], updated))
     return out
@@ -1068,17 +1076,38 @@ def end_sessions(cfg: dict, keys: list[str], force: bool = False) -> list[dict]:
             return {"key": key, "ok": True, "message": end_session(cfg, find_session(key, sessions), force)}
         except CrpmError as e:
             return {"key": key, "ok": False, "message": str(e)}
+        except Exception as e:  # report it with the others: earlier sessions may already be ended
+            log.exception("ending %s failed", key)
+            return {"key": key, "ok": False, "message": f"{key}: unexpected error: {e}"}
     with ThreadPoolExecutor(END_WORKERS) as pool:
         return list(pool.map(one, keys))
 
 
+CLEANUP_SUGGEST_AGE = 24 * 3600   # Clean up pre-selects sessions idle at least this long
+CLEANUP_RECENT_AGE = 3600         # ...and warns about ones active more recently (may still be in use)
+
+
+def cleanup_eligible(info: dict) -> bool:
+    """Whether Clean up offers a session (session_info/end_check dict): the app can't reach it (not
+    on Remote Control), it's idle, running nothing, and isn't the session crpm itself runs in."""
+    return not info["remote"] and info["status"] == "idle" and not info["jobs"] and not is_ancestor(info["pid"])
+
+
 def cleanup_candidates(cfg: dict) -> list[dict]:
-    """Sessions the app can't reach (not on Remote Control), idle and running nothing: usually ones
-    archived in the app. Oldest activity first."""
+    """Sessions Clean up offers, oldest activity first. Usually ones archived in the app, but a live
+    session that dropped off Remote Control looks the same, so only long-idle ones are `suggested`
+    (pre-selected), and recently active ones are flagged `recent`."""
     kids = children_map()
-    out = [end_check(cfg, s, kids) for s in live_sessions(include_local=True)
-           if not s.session_id and s.status == "idle" and not session_jobs(s.pid, kids) and not is_ancestor(s.pid)]
-    return sorted(out, key=lambda i: i["last_active"])
+    now = time.time()
+    out = []
+    for s in live_sessions(include_local=True):
+        c = end_check(cfg, s, kids)
+        if cleanup_eligible(c):
+            idle = now - c["last_active"] if c["last_active"] else None   # None: unknown
+            c["suggested"] = idle is not None and idle >= CLEANUP_SUGGEST_AGE
+            c["recent"] = idle is not None and idle < CLEANUP_RECENT_AGE
+            out.append(c)
+    return sorted(out, key=lambda i: i["last_active"] or now)   # unknown age sorts as newest
 
 
 def fmt_age(ts: float) -> str:
@@ -1248,6 +1277,7 @@ def cmd_end_session(cfg: dict, a) -> int:
     if not (a.ids or a.project or a.local_only or a.idle_for):
         raise CrpmError("say which sessions: session/conversation IDs, --project, --local-only and/or --idle-for")
     chosen = live_sessions(include_local=True)
+    missing = 0   # IDs that matched nothing: the exit status must say so, even if the rest succeed
     if a.ids:
         found = []
         for key in a.ids:
@@ -1255,6 +1285,7 @@ def cmd_end_session(cfg: dict, a) -> int:
                 found.append(find_session(key, chosen))
             except CrpmError as e:
                 print(f"crpm end-session: {e}", file=sys.stderr)
+                missing += 1
         chosen = list({s.pid: s for s in found}.values())
     if a.project:
         chosen = [s for s in chosen if session_project(cfg, s) == a.project]
@@ -1282,7 +1313,7 @@ def cmd_end_session(cfg: dict, a) -> int:
             print(f"skip {c['key']}: {c['blocked']}" + ("" if c["self"] else " (--force ends it anyway)"))
     if a.dry_run or not go:
         print(f"would end {len(go)} session(s)" if a.dry_run else "nothing to end")
-        return 0 if a.dry_run else 1
+        return int(bool(missing)) if a.dry_run else 1
     if not a.yes:
         if not sys.stdin.isatty():
             raise CrpmError("not asking without a terminal: pass -y to confirm")
@@ -1290,7 +1321,7 @@ def cmd_end_session(cfg: dict, a) -> int:
         if answer.strip().lower() not in ("y", "yes"):
             print("nothing ended")
             return 1
-    rc = 0
+    rc = int(bool(missing))
     for r in end_sessions(cfg, [c["key"] for c in go], force=a.force):
         print(r["message"], file=sys.stdout if r["ok"] else sys.stderr)
         rc |= not r["ok"]
@@ -1395,9 +1426,8 @@ def api_status(cfg: dict, user: User, _body: dict) -> dict:
     for r in reconnect_candidates(cfg):
         if r.project in projects and time.time() - r.last_active < RECONNECT_SHOW:
             projects[r.project]["reconnectable"].append(asdict(r))
-    cleanup = sum(1 for p in projects.values() for i in p["sessions"] if not i["remote"]
-                  and i["status"] == "idle" and not i["jobs"]) + \
-        sum(1 for i in other if not i["remote"] and i["status"] == "idle" and not i["jobs"])
+    cleanup = sum(1 for p in projects.values() for i in p["sessions"] if cleanup_eligible(i)) + \
+        sum(1 for i in other if cleanup_eligible(i))
     return {"user": user.name, "host": socket.gethostname(), "time": time.time(), "cleanup": cleanup,
             "projects": list(projects.values()), "other_sessions": other}
 
