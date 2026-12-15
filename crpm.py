@@ -424,7 +424,6 @@ class Manager:
                     bo.failures = 0  # stable again
 
         self.handle_trust_prompts(self.tmux.sessions(self.cfg["session_prefix"]))
-        self.track_sessions()
 
     def track_sessions(self) -> None:
         """Keep the session registry current, so `crpm reconnect --all` knows what a reboot interrupted."""
@@ -435,6 +434,8 @@ class Manager:
                 self.registry_saved = time.time()
         except OSError as e:
             log.warning("could not update the session registry: %s", e)
+        except Exception:
+            log.exception("could not update the session registry")
 
     def run(self) -> None:
         def on_term(signum, _frame):
@@ -460,6 +461,7 @@ class Manager:
                 self.reconcile()
             except Exception:
                 log.exception("reconcile failed")
+            self.track_sessions()  # on its own: a failing project must not stop the registry
             for _ in range(int(self.cfg["poll_interval"] * 10)):
                 if self.stopping:
                     break
@@ -703,20 +705,24 @@ def reconnect_candidates(cfg: dict) -> list[Reconnectable]:
     sessions again on their next message, so only ones made by an earlier server need a reconnect.)
     App sessions past Claude Code's reattach window, and dismissed sessions, are left out."""
     served = served_session_ids()
+    open_convs = {s.conversation for s in live_sessions(include_local=True)}
     started = {Path(i["path"]).name: int(i["created"] or 0)
                for i in Tmux(cfg["tmux_socket"]).sessions(cfg["session_prefix"]).values()
                if not i["dead"] and i["path"]}
     reg, marks, boot, now = load_registry(cfg), load_reconnects(cfg), boot_id(), time.time()
+    chain = restarts(reg, boot)
     out: dict[str, Reconnectable] = {}
     for sid, e in reg["sessions"].items():
         if sid in served or not Path(e["cwd"]).is_dir():
             continue
+        if e["kind"] == "terminal" and e.get("conversation") in open_convs:
+            continue  # its conversation is open again (resumed by hand, perhaps without Remote Control)
         mark = marks.get(sid, {})
         if mark.get("at", 0) <= e["last_seen"]:
             mark = {}  # it ran again since
         if mark.get("dismissed"):
             continue
-        cut = interrupted(reg, e, boot)
+        cut = interrupted(reg, e, boot, chain)
         ended = e.get("ended_at") or e["last_seen"]
         if e["kind"] != "terminal" and now - ended > REATTACH_WINDOW:
             continue  # Claude Code won't reattach it any more
@@ -1365,6 +1371,9 @@ REGISTRY_HEARTBEAT = 15.0       # seconds between registry writes when nothing c
 SHUTDOWN_GRACE = 15.0           # sessions that ended this close to the daemon's last look died with the boot
 STOP_NEAR_END = 300.0           # a daemon stop this close to its boot's last journal entry was the shutdown
 BOOTS_KEEP = 5                  # recent boots remembered even if no session ran in them
+SHORT_BOOT = 30 * 60            # sessions interrupted before a boot this short (watched to its end) are
+                                # still offered after it: a second reboot right after the first loses nothing
+RESTART_CHAIN = 4               # how many such boots to look back through
 BOOT_GAP = 15 * 60              # without the journal: the daemon's last look at the previous boot must be
                                 # this close to this boot's start, or a boot without the daemon may lie between
 REATTACH_WINDOW = 4.5 * 3600    # Claude Code reattaches app sessions for about 4h after they stop
@@ -1396,7 +1405,8 @@ def registry_path(cfg: dict) -> Path:
 def load_registry(cfg: dict) -> dict:
     """{"sessions": {session_id: entry}, "boots": {boot_id: last heartbeat},
     "stopped": {boot_id: {"at": when the daemon stopped, "shutdown": did systemctl say the machine was
-    going down}}, for boots that ended (or are running) without the daemon after that}"""
+    going down}}, for boots that ended (or are running) without the daemon after that,
+    "boot_start": {boot_id: when that boot started}}"""
     try:
         d = json.loads(registry_path(cfg).read_text())
         if isinstance(d.get("sessions"), dict) and isinstance(d.get("boots"), dict):
@@ -1405,10 +1415,13 @@ def load_registry(cfg: dict) -> dict:
             stopped = d.get("stopped")
             d["stopped"] = {b: v for b, v in (stopped if isinstance(stopped, dict) else {}).items()
                             if isinstance(v, dict) and "at" in v}
+            starts = d.get("boot_start")
+            d["boot_start"] = {b: t for b, t in (starts if isinstance(starts, dict) else {}).items()
+                               if isinstance(t, (int, float))}
             return d
     except (OSError, ValueError, AttributeError):
         pass
-    return {"sessions": {}, "boots": {}, "stopped": {}}
+    return {"sessions": {}, "boots": {}, "stopped": {}, "boot_start": {}}
 
 
 def valid_entry(sid, e) -> bool:
@@ -1539,17 +1552,20 @@ def track_sessions(cfg: dict, reg: dict, live: list[LiveSession],
     for sid in [k for k, e in sessions.items() if now - e.get("last_seen", 0) > REGISTRY_KEEP]:
         del sessions[sid]
     reg["boots"][boot] = now
+    reg.setdefault("boot_start", {}).setdefault(boot, boot_time())
     recent = sorted(reg["boots"], key=reg["boots"].get, reverse=True)[:BOOTS_KEEP]
     used = {e.get("boot") for e in sessions.values()} | set(recent)
     reg["boots"] = {b: t for b, t in reg["boots"].items() if b in used}
     reg["stopped"] = {b: t for b, t in reg.get("stopped", {}).items() if b in reg["boots"]}
+    reg["boot_start"] = {b: t for b, t in reg.get("boot_start", {}).items() if b in reg["boots"]}
     return before != {k: (e.get("conversation"), e.get("boot"), e.get("ended_at") is None)
                       for k, e in sessions.items()}
 
 
 def previous_boot(reg: dict, boot: str) -> str | None:
-    """The latest boot the registry knows other than this one (the journal knows better: last_restart)."""
-    earlier = [(t, b) for b, t in reg["boots"].items() if b != boot]
+    """The latest boot the registry knows before `boot` (the journal knows better: last_restart)."""
+    upto = reg["boots"].get(boot, float("inf"))
+    earlier = [(t, b) for b, t in reg["boots"].items() if b != boot and t < upto]
     return max(earlier)[1] if earlier else None
 
 
@@ -1580,12 +1596,19 @@ def journal_boots() -> list[tuple[str, float]] | None:
         try:
             r = subprocess.run(["journalctl", "--list-boots", "-o", "json", "--no-pager"],
                                capture_output=True, text=True, timeout=10)
-            boots = [(norm_boot(b["boot_id"]), int(b["last_entry"]) / 1e6) for b in json.loads(r.stdout)]
-            if r.returncode == 0:
-                _journal_boots = boots or None  # no boots at all: the journal can't say, and won't
-            else:
+            if r.returncode != 0:
                 _journal_failed = time.time()
-        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            else:
+                try:
+                    boots = [(norm_boot(b["boot_id"]), int(b["last_entry"]) / 1e6)
+                             for b in json.loads(r.stdout)]
+                except (ValueError, KeyError, TypeError):
+                    # systemd before 251 lists boots as text only. That won't change: stop asking.
+                    log.warning("journalctl --list-boots gave no JSON (systemd older than 251?); deciding "
+                                "which sessions a restart interrupted without the journal")
+                    boots = []
+                _journal_boots = boots or None  # no boots at all: the journal can't say, and won't
+        except (OSError, subprocess.TimeoutExpired):
             _journal_failed = time.time()
     return _journal_boots or None
 
@@ -1599,6 +1622,10 @@ def boot_time() -> float | None:
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def boot_start(reg: dict, boot: str) -> float | None:
+    return boot_time() if boot == boot_id() else reg.get("boot_start", {}).get(boot)
 
 
 def last_restart(reg: dict, boot: str) -> tuple[str, float] | None:
@@ -1626,7 +1653,7 @@ def last_restart(reg: dict, boot: str) -> tuple[str, float] | None:
         return (prev, last) if near_end else None
     # Nothing confirms that `prev` was the boot right before this one; the daemon may have missed
     # one. Only trust it if this boot started soon after the daemon's last look at `prev`.
-    start = boot_time()
+    start = boot_start(reg, boot)
     if start is None or not -60 <= start - last <= BOOT_GAP:
         return None
     if stop and not stop.get("shutdown", True):
@@ -1634,12 +1661,28 @@ def last_restart(reg: dict, boot: str) -> tuple[str, float] | None:
     return prev, last
 
 
-def interrupted(reg: dict, e: dict, boot: str) -> bool:
-    """Was this session running when the machine last restarted?"""
+def restarts(reg: dict, boot: str) -> list[tuple[str, float]]:
+    """The restarts whose sessions are still waiting: the last one, and before it the restarts that
+    ended each short boot (under SHORT_BOOT, watched to its end) between it and this boot. After a
+    longer boot the banner has had its chance, so older sessions are no longer offered."""
+    out: list[tuple[str, float]] = []
     last = last_restart(reg, boot)
-    if not last or e.get("boot") != last[0]:
-        return False
-    return e.get("ended_at") is None or e["ended_at"] >= last[1] - SHUTDOWN_GRACE
+    while last and len(out) < RESTART_CHAIN:
+        out.append(last)
+        prev, look = last
+        start = boot_start(reg, prev)
+        if start is None or look - start > SHORT_BOOT:
+            break
+        last = last_restart(reg, prev)
+    return out
+
+
+def interrupted(reg: dict, e: dict, boot: str, chain: list[tuple[str, float]] | None = None) -> bool:
+    """Was this session running when the machine restarted (the last time, or just before a short boot)?"""
+    for b, look in restarts(reg, boot) if chain is None else chain:
+        if e.get("boot") == b:
+            return e.get("ended_at") is None or e["ended_at"] >= look - SHUTDOWN_GRACE
+    return False
 
 
 def system_stopping() -> bool:
@@ -1719,6 +1762,10 @@ def _reconnect(cfg: dict, sid: str, worktree: Path | None = None) -> str:
     if pid:
         raise AlreadyRunning(f"{sid} is already running (PID {pid})")
     if e["kind"] == "terminal":
+        conv = e.get("conversation")
+        pid = next((s.pid for s in live_sessions(include_local=True) if conv and s.conversation == conv), None)
+        if pid:  # a second claude on the same conversation would interleave its transcript
+            raise AlreadyRunning(f"its conversation is already open in another claude (PID {pid})")
         return resume_terminal(cfg, e)
     found = bridge_worktree(cwd)
     return reconnect_session(cfg, found[0] if found else cwd, sid, e.get("project") or cwd.name)
@@ -1732,19 +1779,21 @@ def reconnect_all(cfg: dict, todo: list[Reconnectable] | None = None) -> list[di
     def one(r: Reconnectable) -> dict:
         out = {**asdict(r), "url": f"https://claude.ai/code/{r.session_id}", "connected": False}
         try:
-            return {**out, "ok": True, "message": reconnect(cfg, r.session_id)}
+            return {**out, "ok": True, "already": False, "message": reconnect(cfg, r.session_id)}
+        except AlreadyRunning as e:  # e.g. a reconnect from the dashboard and the CLI at once
+            return {**out, "ok": True, "already": True, "message": str(e)}
         except Exception as e:  # one session's failure must not hide what happened to the others
-            return {**out, "ok": False, "message": str(e) or type(e).__name__}
+            return {**out, "ok": False, "already": False, "message": str(e) or type(e).__name__}
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(one, todo))
-    pending = {x["session_id"] for x in results if x["ok"]}
+    pending = {x["session_id"] for x in results if x["ok"] and not x["already"]}
     deadline = time.time() + REGISTER_TIMEOUT
     while pending and time.time() < deadline:
         pending -= {s.session_id for s in live_sessions()}
         if pending:
             time.sleep(1)
     for x in results:
-        x["connected"] = x["ok"] and x["session_id"] not in pending
+        x["connected"] = x["ok"] and not x["already"] and x["session_id"] not in pending
     return results
 
 
@@ -1829,6 +1878,8 @@ def cmd_reconnect(cfg: dict, a) -> int:
             label = f"{x['project'] or Path(x['worktree']).parent}: {x['name'] or Path(x['worktree']).name}"
             if x["connected"]:
                 print(f"  ok      {label}\n          {x['url']}")
+            elif x["already"]:
+                print(f"  running {label}: {x['message']}")
             elif x["ok"]:
                 print(f"  started {label} (not on claude.ai yet; it may be waiting on a prompt)\n"
                       f"          {x['message'].splitlines()[-1].strip()}")
@@ -2220,7 +2271,7 @@ def api_reconnect_all(cfg: dict, _user: User, _body: dict) -> dict:
     results = reconnect_all(cfg)
     if not results:
         raise CrpmError("no sessions are waiting to be reconnected")
-    up = sum(x["connected"] for x in results)
+    up = sum(x["connected"] or x["already"] for x in results)
     bad = [f"{x['name'] or x['session_id']}: {x['message']}" for x in results if not x["ok"]]
     msg = f"reconnected {up} of {len(results)} session(s)" + ("".join("\n" + b for b in bad))
     return {"message": msg, "results": results}

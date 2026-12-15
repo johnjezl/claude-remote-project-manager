@@ -43,7 +43,9 @@ claude.ai/code or the Claude mobile app.
   machine went down, crpm can't tell which sessions were still running, so it offers none;
   reconnect them by ID.
   The same goes for a machine that was off for more than 15 minutes, if its journal doesn't
-  keep earlier boots (`Storage=volatile`): crpm can't rule out a boot it missed in between.
+  keep earlier boots (`Storage=volatile`), or with systemd older than 251: crpm can't rule
+  out a boot it missed in between. A second reboot soon after the first (within 30 minutes)
+  doesn't lose the sessions the first one interrupted.
   A session whose reconnect fails stops counting as waiting; `crpm reconnect --dismiss`
   (or **Dismiss**) stops offering the rest.
 
