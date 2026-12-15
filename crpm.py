@@ -627,6 +627,8 @@ def launch_detached(cfg: dict, name: str, cwd: Path, cmd: str, what: str, hint: 
             return f"{what} is already running in tmux: {attach}"
         t.kill(name)  # dead pane left by an older crpm
     if not t.new_session(name, str(cwd), cmd, {}, retain=False):
+        if t.has(name) and not t.is_dead(name):  # another reconnect (CLI, dashboard) just started it
+            return f"{what} is already running in tmux: {attach}"
         raise CrpmError(f"could not start tmux session {name}")
     time.sleep(RECONNECT_SETTLE)
     if not t.has(name):
@@ -1365,7 +1367,7 @@ STOP_NEAR_END = 300.0           # a daemon stop this close to its boot's last jo
 BOOTS_KEEP = 5                  # recent boots remembered even if no session ran in them
 BOOT_GAP = 15 * 60              # without the journal: the daemon's last look at the previous boot must be
                                 # this close to this boot's start, or a boot without the daemon may lie between
-REATTACH_WINDOW = 6 * 3600      # Claude Code reattaches app sessions for about 4h after they stop
+REATTACH_WINDOW = 4.5 * 3600    # Claude Code reattaches app sessions for about 4h after they stop
 
 # Flags of an interactive session that resuming it keeps. Everything else is dropped: --resume,
 # --continue, --worktree (it would make a new worktree), --print, and the first message.
@@ -1457,9 +1459,11 @@ def load_reconnects(cfg: dict) -> dict[str, dict]:
     """{session_id: {"at": time, "failed": error} or {"at": time, "dismissed": true}}"""
     try:
         d = json.loads(reconnects_path(cfg).read_text())
-        return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(v, dict) and isinstance(v.get("at", 0), (int, float))}
 
 
 def mark_reconnect(cfg: dict, sids: list[str], **what) -> None:
@@ -1556,19 +1560,33 @@ def norm_boot(b: str) -> str:
 _journal_boots: list[tuple[str, float]] | None | bool = False  # False: not read yet
 
 
+_journal_failed = 0.0
+JOURNAL_RETRY = 60.0
+
+
 def journal_boots() -> list[tuple[str, float]] | None:
     """[(boot ID, time of its last journal entry)], oldest first; None if the journal can't say.
-    Read once per process: only earlier boots matter, and they don't change."""
-    global _journal_boots
-    if _journal_boots is False:
-        _journal_boots = None
+
+    A successful read is kept for the life of the process: only earlier boots matter, and they
+    don't change. A failed one is retried after JOURNAL_RETRY (journald may be busy at boot).
+
+    Without access to the system journal (not in group systemd-journal or adm) this lists only the
+    boots with entries in the user's own journal. That is still the real boot sequence for crpm's
+    purposes: the user's systemd manager logs there in every boot it runs, so a boot missing from
+    the list is one where no user service and no login ran, and no session could have been
+    closed in it."""
+    global _journal_boots, _journal_failed
+    if _journal_boots is False and time.time() - _journal_failed >= JOURNAL_RETRY:
         try:
             r = subprocess.run(["journalctl", "--list-boots", "-o", "json", "--no-pager"],
                                capture_output=True, text=True, timeout=10)
             boots = [(norm_boot(b["boot_id"]), int(b["last_entry"]) / 1e6) for b in json.loads(r.stdout)]
-            _journal_boots = boots or None
+            if r.returncode == 0:
+                _journal_boots = boots or None  # no boots at all: the journal can't say, and won't
+            else:
+                _journal_failed = time.time()
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
-            pass
+            _journal_failed = time.time()
     return _journal_boots or None
 
 
@@ -1602,8 +1620,10 @@ def last_restart(reg: dict, boot: str) -> tuple[str, float] | None:
     last = stop["at"] if stop else reg["boots"][prev]  # no stop recorded: power loss, crash or SIGKILL
     if end is not None:
         # The daemon must have watched until the boot ended. If it stopped, or died without recording
-        # a stop, well before then, sessions could have ended unseen.
-        return (prev, last) if end - last <= STOP_NEAR_END else None
+        # a stop, well before then, sessions could have ended unseen. A stop that systemctl called
+        # the shutdown counts however long the rest of the shutdown took (stop-job timeouts).
+        near_end = end - last <= STOP_NEAR_END or bool(stop and stop.get("shutdown"))
+        return (prev, last) if near_end else None
     # Nothing confirms that `prev` was the boot right before this one; the daemon may have missed
     # one. Only trust it if this boot started soon after the daemon's last look at `prev`.
     start = boot_time()
@@ -1639,7 +1659,10 @@ def system_state() -> str:
 
 
 def resume_terminal(cfg: dict, e: dict) -> str:
-    """Resume an interactive session's conversation, Remote Control on, in a detached tmux session."""
+    """Resume an interactive session's conversation, Remote Control on, in a detached tmux session.
+    The session comes back under its old session ID and claude.ai URL: tested 2026-11-21 (a session
+    resumed after a simulated reboot was served under its previous session_... ID), so waiting
+    for the old ID in reconnect_all is right."""
     sid, cwd, conv = e["session_id"], Path(e["cwd"]), e.get("conversation") or ""
     projects = claude_config_dir() / "projects"
     transcript = projects / re.sub(r"[^A-Za-z0-9]", "-", str(cwd)) / f"{conv}.jsonl"
@@ -1747,7 +1770,11 @@ def cmd_status(cfg: dict, _a) -> int:
         print("no managed sessions running")
     for s in have:
         print(f"{s.tmux:40} {s.state:26} {s.capacity:8} {s.mode:9} {s.path}")
-    cut = sum(r.waiting for r in reconnect_candidates(cfg))
+    try:
+        cut = sum(r.waiting for r in reconnect_candidates(cfg))
+    except Exception as e:  # only a hint: the status above is what was asked for
+        print(f"\n(could not check for sessions to reconnect: {e})", file=sys.stderr)
+        cut = 0
     if cut:
         print(f"\n{cut} session(s) were running when the machine restarted: crpm reconnect --all")
     return 0
@@ -2110,7 +2137,12 @@ def api_status(cfg: dict, user: User, _body: dict) -> dict:
     for i in project_sessions(cfg):
         (projects[i["project"]]["sessions"] if i["project"] in projects else other).append(i)
     other_reconnectable = []
-    for r in reconnect_candidates(cfg):
+    try:
+        candidates = reconnect_candidates(cfg)
+    except Exception:  # don't take the whole dashboard down with it
+        log.exception("could not list sessions to reconnect")
+        candidates = []
+    for r in candidates:
         item = {**asdict(r), "waiting": r.waiting}
         (projects[r.project]["reconnectable"] if r.project in projects else other_reconnectable).append(item)
     every = [r for p in projects.values() for r in p["reconnectable"]] + other_reconnectable

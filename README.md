@@ -38,7 +38,7 @@ claude.ai/code or the Claude mobile app.
   `crpm reconnect --all` (or **Reconnect all** in the dashboard) brings back every session
   that was running, at its same claude.ai link. Sessions started in a terminal or with
   `crpm new-session` resume their conversation. Sessions opened from the app are reattached,
-  which Claude Code allows for about 4 hours after they stopped. Sessions you closed
+  which Claude Code allows for about 4 hours after they stopped (crpm offers them for 4½). Sessions you closed
   yourself are not brought back. If the daemon was stopped (or had died) well before the
   machine went down, crpm can't tell which sessions were still running, so it offers none;
   reconnect them by ID.
