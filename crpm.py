@@ -446,6 +446,7 @@ class Manager:
         log.info("watching %s (tmux socket '%s')", self.cfg["projects_dir"], self.cfg["tmux_socket"])
         self.registry = load_registry(self.cfg)
         boot = boot_id()
+        system_state()  # learn whether systemctl answers here (shutdown_begun)
         if boot not in self.registry["boots"]:  # first start in this boot
             try:
                 cut = sum(r.waiting for r in reconnect_candidates(self.cfg))
@@ -1525,7 +1526,7 @@ def launch_flags(argv: list[str]) -> dict:
 
 
 def track_sessions(cfg: dict, reg: dict, live: list[LiveSession],
-                   shutting_down=lambda: system_state() == "stopping") -> bool:
+                   shutting_down=lambda: shutdown_begun()) -> bool:
     """Update the registry from the sessions running now. True if anything but timestamps changed.
     Sessions that go away once shutdown has begun are not marked ended: the shutdown ended them
     (login sessions can be stopped well before the daemon is)."""
@@ -1542,8 +1543,9 @@ def track_sessions(cfg: dict, reg: dict, live: list[LiveSession],
             e["first_seen"] = now  # running again (after a reboot, or served again): a new run
         e.update(conversation=s.conversation, cwd=str(s.cwd), name=s.name, kind=s.kind,
                  project=session_project(cfg, s) or "", tmux=s.tmux, boot=boot, last_seen=now, ended_at=None)
-        if s.kind == "terminal":
-            e["flags"] = launch_flags(proc_argv(s.pid))
+        argv = proc_argv(s.pid) if s.kind == "terminal" else []
+        if argv:  # empty once the process is exiting (at shutdown): keep what was read while it ran
+            e["flags"] = launch_flags(argv)
     gone = [e for sid, e in sessions.items()
             if sid not in seen and e.get("boot") == boot and e.get("ended_at") is None]
     if gone and not shutting_down():  # only asks systemctl when a session just went away
@@ -1578,13 +1580,18 @@ _journal_boots: list[tuple[str, float]] | None | bool = False  # False: not read
 
 _journal_failed = 0.0
 JOURNAL_RETRY = 60.0
+JOURNAL_CACHE = (Path(os.environ["XDG_RUNTIME_DIR"]) / "crpm" / "journal-boots.json"
+                 if os.environ.get("XDG_RUNTIME_DIR") else None)
 
 
 def journal_boots() -> list[tuple[str, float]] | None:
     """[(boot ID, time of its last journal entry)], oldest first; None if the journal can't say.
 
-    A successful read is kept for the life of the process: only earlier boots matter, and they
-    don't change. A failed one is retried after JOURNAL_RETRY (journald may be busy at boot).
+    A successful read is kept for the rest of the boot: only earlier boots matter, and they don't
+    change. It is shared with the other crpm processes (daemon, dashboard, CLI) through
+    JOURNAL_CACHE, in the runtime directory, which the next boot starts without, since listing
+    boots reads the whole journal and can take seconds. A failed read is retried after
+    JOURNAL_RETRY (journald may be busy at boot).
 
     Without access to the system journal (not in group systemd-journal or adm) this lists only the
     boots with entries in the user's own journal. That is still the real boot sequence for crpm's
@@ -1592,6 +1599,13 @@ def journal_boots() -> list[tuple[str, float]] | None:
     the list is one where no user service and no login ran, and no session could have been
     closed in it."""
     global _journal_boots, _journal_failed
+    if _journal_boots is False and JOURNAL_CACHE:
+        try:
+            c = json.loads(JOURNAL_CACHE.read_text())
+            if c.get("boot") == boot_id():
+                _journal_boots = [(str(b), float(t)) for b, t in c["boots"]] or None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
     if _journal_boots is False and time.time() - _journal_failed >= JOURNAL_RETRY:
         try:
             r = subprocess.run(["journalctl", "--list-boots", "-o", "json", "--no-pager"],
@@ -1607,7 +1621,13 @@ def journal_boots() -> list[tuple[str, float]] | None:
                     log.warning("journalctl --list-boots gave no JSON (systemd older than 251?); deciding "
                                 "which sessions a restart interrupted without the journal")
                     boots = []
+                if boots and norm_boot(boot_id()) not in {b for b, _ in boots}:
+                    _journal_failed = time.time()  # this boot hasn't reached the journal yet
+                    return None
                 _journal_boots = boots or None  # no boots at all: the journal can't say, and won't
+                if JOURNAL_CACHE:
+                    with contextlib.suppress(OSError):
+                        write_json(JOURNAL_CACHE, {"boot": boot_id(), "boots": boots})
         except (OSError, subprocess.TimeoutExpired):
             _journal_failed = time.time()
     return _journal_boots or None
@@ -1692,13 +1712,27 @@ def system_stopping() -> bool:
     return system_state() not in ("running", "degraded", "starting", "initializing", "maintenance")
 
 
+_systemctl_answered = False
+
+
 def system_state() -> str:
     """`systemctl is-system-running`: "stopping" once shutdown has begun; "" if it can't say."""
+    global _systemctl_answered
     try:
         r = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=3)
-        return r.stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
+    state = r.stdout.strip()
+    _systemctl_answered = _systemctl_answered or bool(state)
+    return state
+
+
+def shutdown_begun() -> bool:
+    """Has shutdown begun? systemctl going silent counts too, once it has answered before in this
+    process (D-Bus is busy or gone mid-shutdown); where it never answers (containers), it doesn't,
+    or no session would ever be seen to end."""
+    state = system_state()
+    return state == "stopping" or (not state and _systemctl_answered)
 
 
 def resume_terminal(cfg: dict, e: dict) -> str:

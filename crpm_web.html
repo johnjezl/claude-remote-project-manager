@@ -459,8 +459,14 @@ function recoverRow(r) {
     h("div", { class: "sact" },
       btn("c:" + r.session_id, r.failed ? "Retry" : "Reconnect", () => act("c:" + r.session_id, "Reconnecting…",
         () => api("POST", `/api/sessions/${encodeURIComponent(r.session_id)}/reconnect`)), "small"),
-      r.interrupted ? btn("d:" + r.session_id, "Dismiss", () => act("d:" + r.session_id, "Dismissing…",
-        () => api("POST", "/api/reconnect-dismiss", { session_id: r.session_id })), "small") : null));
+      r.interrupted ? btn("d:" + r.session_id, "Dismiss", async () => {
+        if (await confirmBox(`Dismiss ${r.name || r.session_id}?`, [
+          "It won't be offered for reconnecting any more.",
+          h("p", { style: "margin:0" }, "To bring it back later: ", h("code", { text: "crpm reconnect " + r.session_id }))],
+          "Dismiss"))
+          act("d:" + r.session_id, "Dismissing…",
+            () => api("POST", "/api/reconnect-dismiss", { session_id: r.session_id }));
+      }, "small") : null));
 }
 
 // Opens by itself the first time it has sessions stopped by a restart; after that it follows the user.
@@ -710,8 +716,13 @@ function render() {
       h("span", { text: `${state.interrupted} session${state.interrupted > 1 ? "s were" : " was"} running when this machine restarted.` }),
       btn("reconnect-all", "Reconnect all", () => act("reconnect-all", "Reconnecting…",
         () => api("POST", "/api/reconnect-all")), "attn small"),
-      btn("dismiss-all", "Dismiss", () => act("dismiss-all", "Dismissing…",
-        () => api("POST", "/api/reconnect-dismiss", {})), "small")) : null,
+      btn("dismiss-all", "Dismiss", async () => {
+        if (await confirmBox(`Dismiss ${state.interrupted} session${state.interrupted > 1 ? "s" : ""}?`, [
+          "Sessions stopped by the restart won't be offered for reconnecting any more.",
+          h("p", { style: "margin:0" }, "After that, one can only be brought back by its session ID, from a shell: ",
+            h("code", { text: "crpm reconnect ID" }))], "Dismiss all"))
+          act("dismiss-all", "Dismissing…", () => api("POST", "/api/reconnect-dismiss", {}));
+      }, "small")) : null,
     !state ? h("div", { class: "empty", style: "padding:24px 0", text: loadError ? "" : "Loading…" }) : [
       active.length ? h("div", { class: "section-title", text: "Active" }) : null,
       h("div", { class: "list" }, active.map(projectCard)),
