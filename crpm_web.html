@@ -216,7 +216,8 @@ pre.jobs { max-height: 22dvh; white-space: pre-wrap; word-break: break-all; }
     <div class="hint">These sessions run on this machine but aren't on Remote Control, and are idle with nothing
       running. They're usually ones you archived in the app. Ending them frees their memory; their conversations
       (<code>claude --resume</code>) and worktrees are kept. Sessions that are busy or running jobs aren't listed.
-      A live session that dropped off Remote Control looks the same, so only sessions idle for over a day
+      A live session that dropped off Remote Control, or one you keep open in a terminal, looks the same, so
+      only sessions idle for over a day and not open anywhere (an attached tmux session or a terminal window)
       start selected.</div>
     <div class="clbar">
       <label class="check"><input type="checkbox" id="clAll"> Select all</label>
@@ -399,7 +400,7 @@ function sessionRow(s, project) {
     h("div", { class: "sact" },
       s.url ? h("a", { class: "btn small", href: s.url, target: "_blank", rel: "noopener noreferrer", text: "Open" }) : null,
       btn("s:" + s.key, s.remote ? "Restart" : "Connect", restart, "small"),
-      btn("e:" + s.key, "End", () => endSession(s), "small danger")));
+      btn("e:" + s.handle, "End", () => endSession(s), "small danger")));
 }
 
 function projectCard(p) {
@@ -546,6 +547,7 @@ async function openCleanup() {
           [c.project || "outside projects", where, "last active " + ago(c.last_active)].join(" · "),
           c.dirty ? h("span", { class: "warnline", text: ` · ${c.dirty} uncommitted (kept)` }) : null),
         c.recent ? h("div", { class: "ssub warnline", text: "⚠ Active in the last hour: it may still be in use." }) : null,
+        c.visible ? h("div", { class: "ssub warnline", text: `⚠ It's ${c.visible}, so someone may be using it.` }) : null,
         h("div", { class: "sid" }, h("code", { text: c.conversation }))));
   }));
   cleanCount();
