@@ -471,7 +471,7 @@ class Manager:
         # were interrupted; if not, and the machine restarts before the daemon is back, none can be
         # called interrupted. last_restart decides which: from the journal if it keeps this boot,
         # else from systemctl's answer now. (A journal kept in memory loses this boot at the reboot.)
-        self.registry["stopped"][boot] = {"at": time.time(), "shutdown": system_stopping()}
+        self.registry["stopped"][boot] = {"at": time.time(), "shutdown": shutdown_answer()}
         try:
             save_registry(self.cfg, self.registry)
         except OSError as e:
@@ -1370,6 +1370,7 @@ def parse_age(text: str) -> float:
 REGISTRY_KEEP = 14 * 24 * 3600  # forget sessions not seen for this long
 REGISTRY_HEARTBEAT = 15.0       # seconds between registry writes when nothing changes
 SHUTDOWN_GRACE = 15.0           # sessions that ended this close to the daemon's last look died with the boot
+UNSURE_GRACE = 600.0            # the same, for sessions that ended while systemctl wasn't answering
 STOP_NEAR_END = 300.0           # a daemon stop this close to its boot's last journal entry was the shutdown
 BOOTS_KEEP = 5                  # recent boots remembered even if no session ran in them
 SHORT_BOOT = 30 * 60            # sessions interrupted before a boot this short (watched to its end) are
@@ -1541,6 +1542,7 @@ def track_sessions(cfg: dict, reg: dict, live: list[LiveSession],
         e = sessions.setdefault(s.session_id, {"session_id": s.session_id, "first_seen": now})
         if e.get("boot") != boot or e.get("ended_at") is not None:
             e["first_seen"] = now  # running again (after a reboot, or served again): a new run
+            e.pop("ended_unsure", None)
         e.update(conversation=s.conversation, cwd=str(s.cwd), name=s.name, kind=s.kind,
                  project=session_project(cfg, s) or "", tmux=s.tmux, boot=boot, last_seen=now, ended_at=None)
         argv = proc_argv(s.pid) if s.kind == "terminal" else []
@@ -1548,9 +1550,12 @@ def track_sessions(cfg: dict, reg: dict, live: list[LiveSession],
             e["flags"] = launch_flags(argv)
     gone = [e for sid, e in sessions.items()
             if sid not in seen and e.get("boot") == boot and e.get("ended_at") is None]
-    if gone and not shutting_down():  # only asks systemctl when a session just went away
+    sd = shutting_down() if gone else False  # only asks systemctl when a session just went away
+    if sd is not True:
         for e in gone:
             e["ended_at"] = now
+            if sd is None:  # can't tell if shutdown took it: see UNSURE_GRACE
+                e["ended_unsure"] = True
     for sid in [k for k, e in sessions.items() if now - e.get("last_seen", 0) > REGISTRY_KEEP]:
         del sessions[sid]
     reg["boots"][boot] = now
@@ -1669,14 +1674,14 @@ def last_restart(reg: dict, boot: str) -> tuple[str, float] | None:
         # The daemon must have watched until the boot ended. If it stopped, or died without recording
         # a stop, well before then, sessions could have ended unseen. A stop that systemctl called
         # the shutdown counts however long the rest of the shutdown took (stop-job timeouts).
-        near_end = end - last <= STOP_NEAR_END or bool(stop and stop.get("shutdown"))
+        near_end = end - last <= STOP_NEAR_END or bool(stop and stop.get("shutdown") is True)
         return (prev, last) if near_end else None
     # Nothing confirms that `prev` was the boot right before this one; the daemon may have missed
     # one. Only trust it if this boot started soon after the daemon's last look at `prev`.
     start = boot_start(reg, boot)
     if start is None or not -60 <= start - last <= BOOT_GAP:
         return None
-    if stop and not stop.get("shutdown", True):
+    if stop and stop.get("shutdown") is False:
         return None  # stopped while the machine stayed up
     return prev, last
 
@@ -1701,15 +1706,21 @@ def interrupted(reg: dict, e: dict, boot: str, chain: list[tuple[str, float]] | 
     """Was this session running when the machine restarted (the last time, or just before a short boot)?"""
     for b, look in restarts(reg, boot) if chain is None else chain:
         if e.get("boot") == b:
-            return e.get("ended_at") is None or e["ended_at"] >= look - SHUTDOWN_GRACE
+            grace = UNSURE_GRACE if e.get("ended_unsure") else SHUTDOWN_GRACE
+            return e.get("ended_at") is None or e["ended_at"] >= look - grace
     return False
 
 
-def system_stopping() -> bool:
-    """Is the machine shutting down? Only used if the journal can't tell afterwards. Anything but
-    a clear "the system is up" counts as shutting down: offering a session that was closed is easier
-    to undo (Dismiss) than not offering one that was running."""
-    return system_state() not in ("running", "degraded", "starting", "initializing", "maintenance")
+SYSTEM_UP = ("running", "degraded", "starting", "initializing", "maintenance")
+
+
+def shutdown_answer() -> bool | None:
+    """Is the machine shutting down? True only if systemctl says "stopping", False if it says the
+    system is up, None if it can't say (no answer, or "offline" in a container). Only a True may
+    overrule the journal; without the journal, None counts as shutting down (BOOT_GAP bounds it),
+    since offering a closed session is easier to undo (Dismiss) than losing a running one."""
+    state = system_state()
+    return True if state == "stopping" else False if state in SYSTEM_UP else None
 
 
 _systemctl_answered = False
@@ -1727,12 +1738,37 @@ def system_state() -> str:
     return state
 
 
-def shutdown_begun() -> bool:
-    """Has shutdown begun? systemctl going silent counts too, once it has answered before in this
-    process (D-Bus is busy or gone mid-shutdown); where it never answers (containers), it doesn't,
-    or no session would ever be seen to end."""
+def shutdown_begun() -> bool | None:
+    """Has shutdown begun? True if systemctl says "stopping"; None if it has gone silent after
+    answering before in this process (D-Bus busy or gone mid-shutdown, or just hung); False
+    otherwise, including where it never answers (containers)."""
     state = system_state()
-    return state == "stopping" or (not state and _systemctl_answered)
+    return True if state == "stopping" else None if not state and _systemctl_answered else False
+
+
+@contextlib.contextmanager
+def conversation_locked(cfg: dict, conv: str):
+    """Hold a lock for this conversation, across threads and processes (flock on its own file)."""
+    if not re.fullmatch(r"[A-Za-z0-9-]+", conv):
+        yield  # nothing to resume anyway (resume_terminal says so)
+        return
+    path = Path(cfg["log_dir"]).expanduser() / "locks" / f"resume-{conv}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def resuming_pid(conv: str) -> int | None:
+    """A process running `claude --resume <conv>` (or -r), whether or not it has registered yet."""
+    if not conv:
+        return None
+    for proc in Path("/proc").glob("[0-9]*"):
+        argv = proc_argv(int(proc.name))
+        for i, a in enumerate(argv):
+            if a == f"--resume={conv}" or a in ("--resume", "-r") and argv[i + 1:i + 2] == [conv]:
+                return int(proc.name)
+    return None
 
 
 def resume_terminal(cfg: dict, e: dict) -> str:
@@ -1796,11 +1832,16 @@ def _reconnect(cfg: dict, sid: str, worktree: Path | None = None) -> str:
     if pid:
         raise AlreadyRunning(f"{sid} is already running (PID {pid})")
     if e["kind"] == "terminal":
-        conv = e.get("conversation")
-        pid = next((s.pid for s in live_sessions(include_local=True) if conv and s.conversation == conv), None)
-        if pid:  # a second claude on the same conversation would interleave its transcript
-            raise AlreadyRunning(f"its conversation is already open in another claude (PID {pid})")
-        return resume_terminal(cfg, e)
+        conv = e.get("conversation") or ""
+        # A second claude on the same conversation would interleave its transcript. The lock makes
+        # parallel reconnects (reconnect_all's pool, the CLI and the dashboard at once) take turns,
+        # and a claude started by an earlier turn shows in /proc at once, before it registers.
+        with conversation_locked(cfg, conv):
+            pid = next((s.pid for s in live_sessions(include_local=True) if conv and s.conversation == conv),
+                       None) or resuming_pid(conv)
+            if pid:
+                raise AlreadyRunning(f"its conversation is already open in another claude (PID {pid})")
+            return resume_terminal(cfg, e)
     found = bridge_worktree(cwd)
     return reconnect_session(cfg, found[0] if found else cwd, sid, e.get("project") or cwd.name)
 
@@ -1832,9 +1873,10 @@ def reconnect_all(cfg: dict, todo: list[Reconnectable] | None = None) -> list[di
 
 
 def dismiss(cfg: dict, session_ids: list[str] | None = None) -> list[str]:
-    """Stop offering these sessions (default: every interrupted one) for reconnecting."""
+    """Stop offering these sessions (default: every waiting one, what the banner and `--all` count;
+    failed ones keep their own Retry and Dismiss) for reconnecting."""
     if session_ids is None:
-        sids = [r.session_id for r in reconnect_candidates(cfg) if r.interrupted]
+        sids = [r.session_id for r in reconnect_candidates(cfg) if r.waiting]
     else:
         sids = [valid_sid(i) for i in session_ids]
         unknown = [s for s in sids if not known_session(cfg, s)]
@@ -1874,7 +1916,7 @@ def cmd_restart(cfg: dict, a) -> int:
 
 def cmd_reconnect(cfg: dict, a) -> int:
     if a.dismiss and (a.all or a.list or a.dry_run):
-        raise CrpmError("--dismiss takes a session ID or nothing (every interrupted session); "
+        raise CrpmError("--dismiss takes a session ID or nothing (every waiting session); "
                         "to see what it would dismiss, use --all --dry-run")
     if a.dry_run and not a.all:
         raise CrpmError("--dry-run only goes with --all (to see everything, use --list)")
@@ -1882,7 +1924,7 @@ def cmd_reconnect(cfg: dict, a) -> int:
         raise CrpmError("give a session ID or --all/--list, not both")
     if a.dismiss:
         sids = dismiss(cfg, [a.session_id] if a.session_id else None)
-        print(f"dismissed {len(sids)} session(s)" if sids else "no interrupted sessions to dismiss")
+        print(f"dismissed {len(sids)} session(s)" if sids else "no waiting sessions to dismiss")
         return 0
     if a.list or a.all:
         found = reconnect_candidates(cfg)
@@ -2312,7 +2354,7 @@ def api_reconnect_all(cfg: dict, _user: User, _body: dict) -> dict:
 
 
 def api_dismiss(cfg: dict, _user: User, body: dict) -> dict:
-    """Stop offering a session (body.session_id), or every interrupted one, for reconnecting."""
+    """Stop offering a session (body.session_id), or every waiting one, for reconnecting."""
     sid = str(body.get("session_id") or "").strip()
     sids = dismiss(cfg, [sid] if sid else None)
     return {"message": f"dismissed {len(sids)} session(s)"}
@@ -2470,7 +2512,7 @@ def main(argv=None) -> int:
     rc.add_argument("--list", action="store_true", help="list sessions that can be reconnected")
     rc.add_argument("--dry-run", action="store_true", help="with --all: only show what would be reconnected")
     rc.add_argument("--dismiss", action="store_true",
-                    help="stop offering this session (default: every interrupted one) for reconnecting")
+                    help="stop offering this session (default: every waiting one) for reconnecting")
     rs = sub.add_parser("restart-session", help="restart idle sessions so they load new config")
     rs.add_argument("ids", nargs="*", metavar="SESSION_ID",
                     help="session_..., cse_..., or the bare ID (default: sessions in the current folder)")

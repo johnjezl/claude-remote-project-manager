@@ -66,8 +66,8 @@ crpm restart sd-mux             # bounce one project
 crpm sessions [PROJECT]         # running sessions and their session IDs (default: the project you're in,
                                 #   else all; --ids for IDs only, --json for details, --remote for RC only)
 crpm reconnect --all            # after a reboot: bring back every session that was running
-crpm reconnect --list           # sessions that can be reconnected (--all --dry-run: just the interrupted ones)
-crpm reconnect --dismiss [ID]   # stop offering a session (no ID: every interrupted one)
+crpm reconnect --list           # sessions that can be reconnected (--all --dry-run: what --all would do)
+crpm reconnect --dismiss [ID]   # stop offering a session (no ID: every waiting one)
 crpm reconnect [SESSION_ID]     # bring one session back (no ID: the session that ran in this folder)
 crpm new-session PROJECT ["first message"] [-n NAME] [--here]
                                 # new Remote Control session in its own worktree; prints its claude.ai link
