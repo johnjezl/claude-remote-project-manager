@@ -713,6 +713,11 @@ class LiveSession:
         return f"{self.pid}.{self.started}"
 
 
+def boot_ticks() -> int:
+    """Now, in the units of proc_start(): clock ticks since boot."""
+    return int(float(Path("/proc/uptime").read_text().split()[0]) * os.sysconf("SC_CLK_TCK"))
+
+
 def proc_start(pid: int) -> str | None:
     """Start time in clock ticks (/proc/<pid>/stat field 22), as Claude Code records it in procStart."""
     try:
@@ -775,10 +780,14 @@ def is_ancestor(pid: int) -> bool:
     return False
 
 
-def terminate(pid: int, timeout: float = 15, while_waiting=None) -> bool:
+def terminate(pid: int, timeout: float = 15, while_waiting=None, expect_start: str | None = None) -> bool:
     """SIGTERM, then SIGKILL after `timeout`. True once the process is gone.
-    while_waiting: called every 0.2s while the process is still alive."""
+    while_waiting: called every 0.2s while the process is still alive.
+    expect_start: the start time (procStart) the caller saw. If `pid` now belongs to a different
+    process (the one it meant has exited and the PID was reused), nothing is signalled."""
     start = proc_start(pid)
+    if expect_start and start != expect_start:
+        return True   # the process it meant is gone
     def alive() -> bool:
         return start is not None and proc_start(pid) == start and \
             Path(f"/proc/{pid}/status").read_text().find("State:\tZ") < 0
@@ -1023,7 +1032,7 @@ def session_jobs(pid: int, kids: dict[int, list[int]]) -> list[str]:
 def dirty_files(path: Path) -> int | None:
     """Uncommitted files in the git checkout at `path`, or None if it isn't one (or git is slow)."""
     try:
-        r = subprocess.run(["git", "-C", str(path), "status", "--porcelain"],
+        r = subprocess.run(["git", "--no-optional-locks", "-C", str(path), "status", "--porcelain"],
                            capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1068,33 +1077,44 @@ def end_session(cfg: dict, s: LiveSession, force: bool = False, offline_only: bo
                         ([f"{len(jobs)} running job(s)"] if jobs else []))
         raise NotIdle(f"skipped {label}: no longer idle ({why})" if offline_only   # Clean up can't force
                       else f"{label} isn't idle ({why}); force it to end anyway")
-    pane = find_pane(s.pid)
+    # a reattached session's tmux pane runs its `remote-control --session-id` server, not claude
+    pane = find_pane(s.parent_pid if s.kind == "reattached" else s.pid)
     # What it started: MCP servers, shells, their children. Keep collecting while it shuts down:
     # a process it starts shows up as its child until the moment it exits, so nothing it spawns
     # late (a forced, busy session may be mid-command) is missed. (Pausing it with SIGSTOP instead
     # would upset job control when it runs in the foreground of an interactive shell.)
     started: dict[int, str | None] = {}
+    since = boot_ticks() - 1   # (clock ticks) only processes started after this can be shutdown orphans
+
+    def ours(p: int, st: str | None) -> bool:   # still the process it was when collected
+        return bool(st) and proc_start(p) == st
 
     def collect() -> None:
         table = proc_table()
         tree = children_map(table)
-        for p in [s.pid, *[p for p, st in started.items() if st and proc_start(p) == st]]:
+        roots = ([s.pid] if ours(s.pid, s.started) else []) + [p for p, st in started.items() if ours(p, st)]
+        for p in roots:
             for d in descendants(p, tree):
                 if d not in started:
                     started[d] = proc_start(d)
         # A child started just before its parent exited is re-parented away, so it's no longer a
-        # descendant. It does keep the process group and session it was born in: also take anything
-        # in a group or session led by the session or a process it started (if that leader's PID
-        # hasn't since been reused by an unrelated process).
+        # descendant. It does keep the process group and session it was born in, so also take
+        # processes in a group or session led by the session or a process it started (unless that
+        # leader's PID now belongs to something else) -- but only ones started since crpm began
+        # ending it: anything older was detached on purpose (`nohup dev-server &`) and is left alone.
         leaders = {p for p, st in [(s.pid, s.started), *started.items()] if st and proc_start(p) in (None, st)}
         for pid, (_, pgid, sid) in table.items():
             if pid not in started and pid != s.pid and (pgid in leaders or sid in leaders):
-                started[pid] = proc_start(pid)
+                st = proc_start(pid)
+                if st and st.isdigit() and int(st) >= since:
+                    started[pid] = st
     collect()
-    if not terminate(s.pid, while_waiting=collect):
+    if not terminate(s.pid, while_waiting=collect, expect_start=s.started):
         raise CrpmError(f"{label}: could not stop PID {s.pid}")
-    if s.kind == "reattached" and s.parent_alive():
-        terminate(s.parent_pid)  # its `remote-control --session-id` server, which only served this session
+    server_note = ""
+    if s.kind == "reattached" and s.parent_alive():   # its server only served this session
+        if not terminate(s.parent_pid, expect_start=s.parent_started):
+            server_note = f" Its remote-control server (PID {s.parent_pid}) would not stop."
     collect()   # anything its surviving shells started meanwhile
     # Claude Code stops its MCP servers and shells on exit; stop whatever it left behind
     left = [p for p, start in started.items() if start and proc_start(p) == start]
@@ -1117,7 +1137,7 @@ def end_session(cfg: dict, s: LiveSession, force: bool = False, offline_only: bo
     extra = f"; also stopped {stopped} process(es) it left running" if stopped else ""
     has_transcript = any((claude_config_dir() / "projects").glob(f"*/{s.conversation}.jsonl"))
     return f"ended {label}{extra}. " + (f"Its transcript is kept: claude --resume {s.conversation}" if has_transcript
-                                         else "It had no conversation yet, so there's nothing to resume.")
+                                         else "It had no conversation yet, so there's nothing to resume.") + server_note
 
 
 HANDLE = re.compile(r"^(\d+)\.(\d+)$")
@@ -1166,20 +1186,21 @@ CLEANUP_SUGGEST_AGE = 24 * 3600   # Clean up pre-selects sessions idle at least 
 CLEANUP_RECENT_AGE = 3600         # ...and warns about ones active more recently (may still be in use)
 
 
-def tmux_panes() -> dict[int, bool]:
-    """{pid of each tmux pane's process: whether a client is attached to its session}, across all
-    of this user's tmux servers, in one call per server."""
-    out: dict[int, bool] = {}
+def tmux_panes(cfg: dict) -> dict[int, tuple[bool, bool]]:
+    """{pid of each tmux pane's process: (a client is attached to its session, it's a project's
+    remote-control server pane)}, across all of this user's tmux servers, one call per server."""
+    out: dict[int, tuple[bool, bool]] = {}
     sock_dir = Path(os.environ.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}"
     for sock in sorted(sock_dir.glob("*")):
         if not sock.is_socket():
             continue
-        r = subprocess.run(["tmux", "-S", str(sock), "list-panes", "-a", "-F", "#{pane_pid}\t#{session_attached}"],
-                           capture_output=True, text=True)
+        r = subprocess.run(["tmux", "-S", str(sock), "list-panes", "-a", "-F",
+                            "#{pane_pid}\t#{session_attached}\t#{session_name}"], capture_output=True, text=True)
         for line in r.stdout.splitlines():
-            pid, _, attached = line.partition("\t")
+            pid, attached, name = (line.split("\t") + ["", ""])[:3]
             if pid.isdigit():
-                out[int(pid)] = attached not in ("", "0")
+                server = sock.name == cfg["tmux_socket"] and name.startswith(cfg["session_prefix"])
+                out[int(pid)] = (attached not in ("", "0"), server)
     return out
 
 
@@ -1191,12 +1212,16 @@ def has_terminal(pid: int) -> bool:
         return False
 
 
-def where_visible(s: LiveSession, panes: dict[int, bool]) -> str:
+def where_visible(s: LiveSession, panes: dict[int, tuple[bool, bool]]) -> str:
     """Where someone may be looking at this session right now, or "" if nowhere: Clean up doesn't
     pre-select sessions that are open somewhere, since those may be in use."""
-    for p in (s.pid, s.parent_pid):   # claude is the pane's process, or runs under the pane's shell
+    p = s.pid
+    while p > 1:   # up to the tmux pane it runs in, however many shells deep
         if p in panes:
-            return "open in an attached tmux session" if panes[p] else ""
+            attached, server = panes[p]
+            # a project server's pane shows the server, not the sessions it spawned
+            return "open in an attached tmux session" if attached and not server else ""
+        p = proc_ppid(p)
     return "open in a terminal" if has_terminal(s.pid) else ""
 
 
@@ -1213,7 +1238,7 @@ def cleanup_candidates(cfg: dict) -> list[dict]:
     recently active ones are flagged `recent`."""
     from concurrent.futures import ThreadPoolExecutor
     kids = children_map()
-    panes = tmux_panes()
+    panes = tmux_panes(cfg)
     now = time.time()
     eligible = [s for s in live_sessions(include_local=True) if cleanup_eligible(session_info(cfg, s, kids))]
     with ThreadPoolExecutor(END_WORKERS) as pool:   # end_check runs `git status`, slow in big repos
@@ -1601,7 +1626,7 @@ def api_new_session(cfg: dict, _user: User, body: dict) -> dict:
 def api_restart_session(cfg: dict, _user: User, body: dict, key: str) -> dict:
     s = find_session(key)
     if s.status != "idle" and not body.get("force"):
-        raise CrpmError(f"{s.name or key} is {s.status}; wait for it to finish, or force the restart")
+        raise CrpmError(f"{s.name or s.key} is {s.status}; wait for it to finish, or force the restart")
     if is_ancestor(s.pid):
         raise CrpmError("this dashboard runs inside that session; restart it from the CLI")
     return {"message": restart_session(cfg, s)}

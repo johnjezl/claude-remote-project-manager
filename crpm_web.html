@@ -559,8 +559,15 @@ $("clGo").onclick = async () => {
   if (!keys.length) return;
   $("clGo").disabled = true;
   $("clGo").replaceChildren(h("span", { class: "spin" }), `Ending ${keys.length}…`);
+  const gen = cleanGen;   // if Clean up is reopened meanwhile, this result belongs to the old list
   try {
     const results = (await api("POST", "/api/sessions/end", { keys })).results;
+    if (gen !== cleanGen) {
+      const ok = results.filter((r) => r.ok).length;
+      toast(`Earlier clean up finished: ended ${ok} of ${results.length}.`, ok < results.length);
+      refresh();
+      return;
+    }
     const failed = results.filter((r) => !r.ok);
     $("clResult").replaceChildren(h("div", { class: failed.length ? "result err" : "result",
       text: `Ended ${results.length - failed.length} of ${results.length}.` +
@@ -569,6 +576,7 @@ $("clGo").onclick = async () => {
     cleanRows.forEach((r) => { r.box.disabled = true; });
     refresh();
   } catch (e) {
+    if (gen !== cleanGen) { if (token) toast(e.message, true); return; }
     $("clResult").replaceChildren(h("div", { class: "result err", text: e.message }));
     cleanCount();
   }
