@@ -56,6 +56,9 @@ crpm new-session PROJECT ["first message"] [-n NAME] [--here]
                                 # new Remote Control session in its own worktree; prints its claude.ai link
 crpm restart-session [ID...]    # restart idle sessions to load new settings/MCP servers/etc.
                                 #   (--project NAME for all of a project's sessions, --dry-run to preview)
+crpm end-session [ID...]        # stop sessions you're done with, e.g. archived in the app (asks first)
+                                #   (--project NAME, --local-only, --idle-for 3d; --dry-run to preview;
+                                #   --force for busy ones). Transcripts and worktrees are kept.
 crpm stop-all                   # stop every server (the daemon restarts them unless it is stopped too)
 journalctl --user -u crpm -f    # daemon log
 tmux -L crpm ls                 # raw tmux view
@@ -73,6 +76,12 @@ from any browser, including your phone:
 * **Trust** a project waiting on its first-run trust prompt, without `crpm attach`
 * restart a project's server, restart a session (or put a local session on Remote Control),
   reconnect a session whose server stopped, view a server's screen and last exit log
+* **End** a session (it shows what's running and what's uncommitted first), or **Clean up**:
+  a checklist of idle sessions that are off Remote Control (usually archived in the app) to end at once
+
+Archiving a session in the app disconnects it but leaves its process, and its MCP servers, running
+on this machine. `crpm end-session` and the dashboard's End / Clean up stop them. A session that is
+busy, waiting on a prompt, or running background jobs is only ended when you force it.
 
 **Logging in.** `install.sh` prints a login link the first time. `crpm web-token` makes a new one
 (and invalidates the old one); the token is in the link's `#fragment`, so it never reaches server

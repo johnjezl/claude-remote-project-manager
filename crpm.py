@@ -15,6 +15,7 @@ Subcommands:
   reconnect         from a session's worktree, bring that session back in tmux
   restart-session   restart idle sessions so they load new settings, MCP servers, etc.
   sessions [PROJECT] list running sessions and their session IDs
+  end-session       stop sessions you're done with (e.g. archived in the app); transcripts are kept
   new-session       start a new Remote Control session in a project (in its own worktree)
   stop-all          shut down every managed remote-control server
   web               serve the web dashboard (what crpm-web.service runs)
@@ -680,6 +681,13 @@ class LiveSession:
     parent_argv: list[str]
     name: str = ""      # the session's name in Claude Code
     tmux: str = ""      # tmux session it runs in, if any
+    updated: float = 0  # when Claude Code last updated the session (epoch seconds)
+    started: str = ""   # process start time (procStart): with pid, identifies this exact process
+    parent_started: str = ""  # the parent's start time when listed: guards against its PID being reused
+
+    def parent_alive(self) -> bool:
+        """Whether parent_pid is still the same process it was when this session was listed."""
+        return bool(self.parent_started) and proc_start(self.parent_pid) == self.parent_started
 
     @property
     def kind(self) -> str:
@@ -697,6 +705,17 @@ class LiveSession:
     def key(self) -> str:
         """Stable ID for any session: its claude.ai session ID, else its local conversation ID."""
         return self.session_id or self.conversation
+
+    @property
+    def handle(self) -> str:
+        """This exact process, as "<pid>.<start>". Unlike `key`, unique even when several processes
+        run the same conversation, and never matches a later process that reuses the PID."""
+        return f"{self.pid}.{self.started}"
+
+
+def boot_ticks() -> int:
+    """Now, in the units of proc_start(): clock ticks since boot."""
+    return int(float(Path("/proc/uptime").read_text().split()[0]) * os.sysconf("SC_CLK_TCK"))
 
 
 def proc_start(pid: int) -> str | None:
@@ -722,6 +741,14 @@ def proc_ppid(pid: int) -> int:
         return 0
 
 
+def epoch_ms(value) -> float:
+    """A session record's millisecond timestamp, or 0 if it's missing or not a number."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def live_sessions(include_local: bool = False) -> list[LiveSession]:
     """Running Remote Control sessions (plus local-only ones with include_local), from Claude
     Code's per-process session records."""
@@ -737,8 +764,10 @@ def live_sessions(include_local: bool = False) -> list[LiveSession]:
                 or proc_start(pid) != str(d.get("procStart")):
             continue  # not a session we list, or the process is gone (or its PID was reused)
         ppid = proc_ppid(pid)
+        updated = max(epoch_ms(d.get(k)) for k in ("updatedAt", "statusUpdatedAt", "startedAt")) / 1000
         out.append(LiveSession(pid, sid, conv, cwd, d.get("status", "?"), ppid, proc_argv(ppid),
-                               str(d.get("name") or ""), str(d.get("tmux") or "").split(":")[0]))
+                               str(d.get("name") or ""), str(d.get("tmux") or "").split(":")[0], updated,
+                               str(d.get("procStart")), proc_start(ppid) or ""))
     return out
 
 
@@ -751,9 +780,14 @@ def is_ancestor(pid: int) -> bool:
     return False
 
 
-def terminate(pid: int, timeout: float = 15) -> bool:
-    """SIGTERM, then SIGKILL after `timeout`. True once the process is gone."""
+def terminate(pid: int, timeout: float = 15, while_waiting=None, expect_start: str | None = None) -> bool:
+    """SIGTERM, then SIGKILL after `timeout`. True once the process is gone.
+    while_waiting: called every 0.2s while the process is still alive.
+    expect_start: the start time (procStart) the caller saw. If `pid` now belongs to a different
+    process (the one it meant has exited and the PID was reused), nothing is signalled."""
     start = proc_start(pid)
+    if expect_start and start != expect_start:
+        return True   # the process it meant is gone
     def alive() -> bool:
         return start is not None and proc_start(pid) == start and \
             Path(f"/proc/{pid}/status").read_text().find("State:\tZ") < 0
@@ -769,6 +803,8 @@ def terminate(pid: int, timeout: float = 15) -> bool:
                     return True
             except OSError:
                 return True
+            if while_waiting:
+                while_waiting()
             time.sleep(0.2)
     return False
 
@@ -796,7 +832,7 @@ def restart_session(cfg: dict, s: LiveSession) -> str:
 
     if s.kind == "reattached":
         server = s.parent_pid
-        if not terminate(s.pid) or (proc_start(server) and not terminate(server)):
+        if not terminate(s.pid) or (s.parent_alive() and not terminate(server)):
             raise CrpmError(f"could not stop PID {s.pid} / its server {server}")
         time.sleep(RESTART_GAP)
         found = bridge_worktree(s.cwd)
@@ -839,8 +875,9 @@ def session_project(cfg: dict, s: LiveSession) -> str | None:
     return s.cwd.relative_to(root).parts[0] if root in s.cwd.parents else None
 
 
-def session_info(cfg: dict, s: LiveSession) -> dict:
-    """A session as plain data, for `crpm sessions --json` and the web dashboard."""
+def session_info(cfg: dict, s: LiveSession, kids: dict[int, list[int]]) -> dict:
+    """A session as plain data, for `crpm sessions --json` and the web dashboard. `kids` is one
+    children_map() for the whole listing: building it scans all of /proc."""
     project = session_project(cfg, s)
     rel = Path(*s.cwd.relative_to(cfg["projects_dir"]).parts[1:]) if project else s.cwd  # within its project
     wt = bridge_worktree(s.cwd)
@@ -851,12 +888,14 @@ def session_info(cfg: dict, s: LiveSession) -> dict:
             "remote": bool(s.session_id),
             "url": f"https://claude.ai/code/{s.session_id}" if s.session_id else "",
             "name": s.name, "kind": s.kind, "status": s.status, "pid": s.pid, "project": project,
-            "folder": str(rel), "worktree": worktree, "tmux": s.tmux}
+            "folder": str(rel), "worktree": worktree, "tmux": s.tmux, "last_active": s.updated, "handle": s.handle,
+            "jobs": len(session_jobs(s.pid, kids))}
 
 
 def project_sessions(cfg: dict, project: str | None = None, include_local: bool = True) -> list[dict]:
     """Running sessions (session_info), optionally only one project's, sorted by project and name."""
-    out = [session_info(cfg, s) for s in live_sessions(include_local=include_local)]
+    kids = children_map()
+    out = [session_info(cfg, s, kids) for s in live_sessions(include_local=include_local)]
     if project is not None:
         out = [i for i in out if i["project"] == project]
     return sorted(out, key=lambda i: ((i["project"] or "~").lower(), i["name"].lower(), i["key"]))
@@ -936,6 +975,298 @@ def new_session(cfg: dict, project: Path, prompt: str | None = None, name: str |
         raise CrpmError(f"{started}\n  not connected to claude.ai after {REGISTER_TIMEOUT:.0f}s; it may be "
                         f"waiting on a prompt. Attach to check: tmux -L {cfg['tmux_socket']} attach -t {tname}")
     raise CrpmError(f"claude exited. To see why, run in {project}:\n  {cmd}")
+
+
+# --------------------------------------------------------------------------- end-session
+# Archiving a session in the app disconnects it but leaves its process (and MCP servers) running
+# here. Ending one stops the process and whatever it started; its transcript and worktree stay,
+# so `claude --resume <conversation>` still works.
+
+SHELL_JOB = "shell-snapshots/snapshot-"   # how Claude Code's Bash tool starts each command
+JOB_CMD = re.compile(r"&& eval '(.*)' < /dev/null", re.S)
+END_WORKERS = 8                            # sessions ended in parallel by end_sessions()
+
+
+def proc_table() -> dict[int, tuple[int, int, int]]:
+    """{pid: (ppid, process group, session)} for every process, from one pass over /proc."""
+    out = {}
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            f = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+            out[int(proc.name)] = (int(f[1]), int(f[2]), int(f[3]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def children_map(table: dict[int, tuple[int, int, int]] | None = None) -> dict[int, list[int]]:
+    """{ppid: [pid, ...]} for every process, from one pass over /proc (or from `table`)."""
+    kids: dict[int, list[int]] = {}
+    for pid, (ppid, _, _) in (table if table is not None else proc_table()).items():
+        if ppid:
+            kids.setdefault(ppid, []).append(pid)
+    return kids
+
+
+def descendants(pid: int, kids: dict[int, list[int]]) -> list[int]:
+    out, todo = [], list(kids.get(pid, []))
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        todo.extend(kids.get(p, []))
+    return out
+
+
+def session_jobs(pid: int, kids: dict[int, list[int]]) -> list[str]:
+    """Commands a session's Bash tool is running right now: background jobs, or the current command."""
+    jobs = []
+    for child in kids.get(pid, []):
+        argv = proc_argv(child)
+        if not any(SHELL_JOB in a for a in argv):
+            continue  # an MCP server or the like, which ends with the session anyway
+        m = JOB_CMD.search(argv[-1])
+        jobs.append(m.group(1).replace("'\"'\"'", "'") if m else argv[-1])
+    return jobs
+
+
+def dirty_files(path: Path) -> int | None:
+    """Uncommitted files in the git checkout at `path`, or None if it isn't one (or git is slow)."""
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", str(path), "status", "--porcelain"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return len(r.stdout.splitlines()) if r.returncode == 0 else None
+
+
+def end_check(cfg: dict, s: LiveSession, kids: dict[int, list[int]] | None = None) -> dict:
+    """What ending `s` would cost: session_info plus the running jobs, uncommitted files, and
+    `blocked` (why it needs force, or "")."""
+    kids = kids if kids is not None else children_map()
+    jobs = session_jobs(s.pid, kids)
+    blocked = []
+    if s.status != "idle":
+        blocked.append(s.status)
+    if jobs:
+        blocked.append(f"running {len(jobs)} job{'s' if len(jobs) > 1 else ''}")
+    if is_ancestor(s.pid):
+        blocked = ["this command runs inside it"]
+    return {**session_info(cfg, s, kids), "job_commands": jobs, "dirty": dirty_files(s.cwd),
+            "blocked": ", ".join(blocked), "self": is_ancestor(s.pid)}
+
+
+class NotIdle(CrpmError):
+    """The session is busy or running jobs, so ending it needs force (the dashboard asks again)."""
+    code = "not_idle"
+
+
+def end_session(cfg: dict, s: LiveSession, force: bool = False, offline_only: bool = False) -> str:
+    """Stop a session's process and everything it started. Its transcript and worktree are kept.
+    offline_only: refuse if it's on Remote Control (Clean up only offers sessions that aren't)."""
+    label = s.name or s.key
+    if is_ancestor(s.pid):
+        raise CrpmError(f"{label}: this command runs inside that session; end it from somewhere else")
+    if s.started and proc_start(s.pid) != s.started:
+        raise CrpmError(f"{label} is no longer running")
+    if offline_only and s.session_id:
+        raise CrpmError(f"{label} is on Remote Control now, so Clean up left it running")
+    kids = children_map()
+    jobs = session_jobs(s.pid, kids)
+    if not force and (s.status != "idle" or jobs):
+        why = ", ".join(([f"status {s.status}"] if s.status != "idle" else []) +
+                        ([f"{len(jobs)} running job(s)"] if jobs else []))
+        raise NotIdle(f"skipped {label}: no longer idle ({why})" if offline_only   # Clean up can't force
+                      else f"{label} isn't idle ({why}); force it to end anyway")
+    # a reattached session's tmux pane runs its `remote-control --session-id` server, not claude
+    pane = find_pane(s.parent_pid if s.kind == "reattached" else s.pid)
+    # What it started: MCP servers, shells, their children. Keep collecting while it shuts down:
+    # a process it starts shows up as its child until the moment it exits, so nothing it spawns
+    # late (a forced, busy session may be mid-command) is missed. (Pausing it with SIGSTOP instead
+    # would upset job control when it runs in the foreground of an interactive shell.)
+    started: dict[int, str | None] = {}
+    since = boot_ticks() - 1   # (clock ticks) only processes started after this can be shutdown orphans
+
+    def ours(p: int, st: str | None) -> bool:   # still the process it was when collected
+        return bool(st) and proc_start(p) == st
+
+    def collect() -> None:
+        table = proc_table()
+        tree = children_map(table)
+        roots = ([s.pid] if ours(s.pid, s.started) else []) + [p for p, st in started.items() if ours(p, st)]
+        for p in roots:
+            for d in descendants(p, tree):
+                if d not in started:
+                    started[d] = proc_start(d)
+        # A child started just before its parent exited is re-parented away, so it's no longer a
+        # descendant. It does keep the process group and session it was born in, so also take
+        # processes in a group or session led by the session or a process it started (unless that
+        # leader's PID now belongs to something else) -- but only ones started since crpm began
+        # ending it: anything older was detached on purpose (`nohup dev-server &`) and is left alone.
+        leaders = {p for p, st in [(s.pid, s.started), *started.items()] if st and proc_start(p) in (None, st)}
+        for pid, (_, pgid, sid) in table.items():
+            if pid not in started and pid != s.pid and (pgid in leaders or sid in leaders):
+                st = proc_start(pid)
+                if st and st.isdigit() and int(st) >= since:
+                    started[pid] = st
+    collect()
+    if not terminate(s.pid, while_waiting=collect, expect_start=s.started):
+        raise CrpmError(f"{label}: could not stop PID {s.pid}")
+    server_note = ""
+    if s.kind == "reattached" and s.parent_alive():   # its server only served this session
+        if not terminate(s.parent_pid, expect_start=s.parent_started):
+            server_note = f" Its remote-control server (PID {s.parent_pid}) would not stop."
+    collect()   # anything its surviving shells started meanwhile
+    # Claude Code stops its MCP servers and shells on exit; stop whatever it left behind
+    left = [p for p, start in started.items() if start and proc_start(p) == start]
+    stopped = len(left)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for p in left:
+            try:
+                os.kill(p, sig)
+            except ProcessLookupError:
+                pass
+        time.sleep(1)
+        left = [p for p in left if proc_start(p) == started[p]]
+        if not left:
+            break
+    # a tmux session crpm made for it closes with it; clear one left behind with a dead pane
+    tm = Tmux(cfg["tmux_socket"])
+    if pane and Path(pane[0]).name == cfg["tmux_socket"] and s.tmux.startswith((NEW_SESSION_PREFIX, RECONNECT_PREFIX)) \
+            and tm.has(s.tmux) and tm.is_dead(s.tmux):
+        tm.kill(s.tmux)
+    extra = f"; also stopped {stopped} process(es) it left running" if stopped else ""
+    has_transcript = any((claude_config_dir() / "projects").glob(f"*/{s.conversation}.jsonl"))
+    return f"ended {label}{extra}. " + (f"Its transcript is kept: claude --resume {s.conversation}" if has_transcript
+                                         else "It had no conversation yet, so there's nothing to resume.") + server_note
+
+
+HANDLE = re.compile(r"^(\d+)\.(\d+)$")
+
+
+def find_session(key: str, sessions: list[LiveSession] | None = None) -> LiveSession:
+    """The one running session `key` names: a handle ("<pid>.<start>", exact), a claude.ai session
+    ID, or a conversation ID. An ID that more than one process is running is refused."""
+    sessions = sessions if sessions is not None else live_sessions(include_local=True)
+    if HANDLE.match(key):
+        for s in sessions:
+            if s.handle == key:
+                return s
+        raise CrpmError(f"session {key} is no longer running")
+    short = short_id(key)
+    hits = [s for s in sessions if short and short in (short_id(s.session_id), s.conversation)]
+    if len(hits) > 1:
+        raise CrpmError(f"{len(hits)} running sessions match {key}; name one by its handle: "
+                        + ", ".join(s.handle for s in hits))
+    if not hits:
+        raise CrpmError(f"no running session {key}")
+    return hits[0]
+
+
+def end_sessions(cfg: dict, keys: list[str], force: bool = False, offline_only: bool = False) -> list[dict]:
+    """End several sessions in parallel -> [{key, ok, message}] in the order given. Repeated keys are
+    ended once. Pass handles (LiveSession.handle) where you have them: they can't be ambiguous."""
+    from concurrent.futures import ThreadPoolExecutor
+    sessions = live_sessions(include_local=True)
+    keys = list(dict.fromkeys(keys))
+
+    def one(key: str) -> dict:
+        try:
+            s = find_session(key, sessions)
+            return {"key": key, "ok": True, "message": end_session(cfg, s, force, offline_only)}
+        except CrpmError as e:
+            return {"key": key, "ok": False, "message": str(e)}
+        except Exception as e:  # report it with the others: earlier sessions may already be ended
+            log.exception("ending %s failed", key)
+            return {"key": key, "ok": False, "message": f"{key}: unexpected error: {e}"}
+    with ThreadPoolExecutor(END_WORKERS) as pool:
+        return list(pool.map(one, keys))
+
+
+CLEANUP_SUGGEST_AGE = 24 * 3600   # Clean up pre-selects sessions idle at least this long
+CLEANUP_RECENT_AGE = 3600         # ...and warns about ones active more recently (may still be in use)
+
+
+def tmux_panes(cfg: dict) -> dict[int, tuple[bool, bool]]:
+    """{pid of each tmux pane's process: (a client is attached to its session, it's a project's
+    remote-control server pane)}, across all of this user's tmux servers, one call per server."""
+    out: dict[int, tuple[bool, bool]] = {}
+    sock_dir = Path(os.environ.get("TMUX_TMPDIR", "/tmp")) / f"tmux-{os.getuid()}"
+    for sock in sorted(sock_dir.glob("*")):
+        if not sock.is_socket():
+            continue
+        r = subprocess.run(["tmux", "-S", str(sock), "list-panes", "-a", "-F",
+                            "#{pane_pid}\t#{session_attached}\t#{session_name}"], capture_output=True, text=True)
+        for line in r.stdout.splitlines():
+            pid, attached, name = (line.split("\t") + ["", ""])[:3]
+            if pid.isdigit():
+                server = sock.name == cfg["tmux_socket"] and name.startswith(cfg["session_prefix"])
+                out[int(pid)] = (attached not in ("", "0"), server)
+    return out
+
+
+def has_terminal(pid: int) -> bool:
+    """Whether the process has a controlling terminal (/proc/<pid>/stat tty_nr)."""
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[4]) != 0
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def where_visible(s: LiveSession, panes: dict[int, tuple[bool, bool]]) -> str:
+    """Where someone may be looking at this session right now, or "" if nowhere: Clean up doesn't
+    pre-select sessions that are open somewhere, since those may be in use."""
+    p = s.pid
+    while p > 1:   # up to the tmux pane it runs in, however many shells deep
+        if p in panes:
+            attached, server = panes[p]
+            # a project server's pane shows the server, not the sessions it spawned
+            return "open in an attached tmux session" if attached and not server else ""
+        p = proc_ppid(p)
+    return "open in a terminal" if has_terminal(s.pid) else ""
+
+
+def cleanup_eligible(info: dict) -> bool:
+    """Whether Clean up offers a session (session_info/end_check dict): the app can't reach it (not
+    on Remote Control), it's idle, running nothing, and isn't the session crpm itself runs in."""
+    return not info["remote"] and info["status"] == "idle" and not info["jobs"] and not is_ancestor(info["pid"])
+
+
+def cleanup_candidates(cfg: dict) -> list[dict]:
+    """Sessions Clean up offers, oldest activity first. Usually ones archived in the app, but a live
+    session that dropped off Remote Control, or a plain terminal session, looks the same. So only
+    ones idle for a day and not open anywhere (`visible`) are `suggested` (pre-selected), and
+    recently active ones are flagged `recent`."""
+    from concurrent.futures import ThreadPoolExecutor
+    kids = children_map()
+    panes = tmux_panes(cfg)
+    now = time.time()
+    eligible = [s for s in live_sessions(include_local=True) if cleanup_eligible(session_info(cfg, s, kids))]
+    with ThreadPoolExecutor(END_WORKERS) as pool:   # end_check runs `git status`, slow in big repos
+        out = list(pool.map(lambda s: end_check(cfg, s, kids), eligible))
+    for s, c in zip(eligible, out):
+        idle = now - c["last_active"] if c["last_active"] else None   # None: unknown
+        c["visible"] = where_visible(s, panes)
+        c["suggested"] = idle is not None and idle >= CLEANUP_SUGGEST_AGE and not c["visible"]
+        c["recent"] = idle is not None and idle < CLEANUP_RECENT_AGE
+    return sorted(out, key=lambda i: i["last_active"] or now)   # unknown age sorts as newest
+
+
+def fmt_age(ts: float) -> str:
+    sec = max(0.0, time.time() - ts) if ts else 0
+    if not ts:
+        return "?"
+    if sec < 5400:
+        return f"{sec / 60:.0f}m ago"
+    if sec < 129600:
+        return f"{sec / 3600:.0f}h ago"
+    return f"{sec / 86400:.0f}d ago"
+
+
+def parse_age(text: str) -> float:
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", text.strip())
+    if not m:
+        raise CrpmError(f"not a duration: {text!r} (e.g. 90m, 12h, 3d)")
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1083,6 +1414,61 @@ def cmd_new_session(cfg: dict, a) -> int:
     return 0
 
 
+def cmd_end_session(cfg: dict, a) -> int:
+    if not (a.ids or a.project or a.local_only or a.idle_for):
+        raise CrpmError("say which sessions: session/conversation IDs, --project, --local-only and/or --idle-for")
+    chosen = live_sessions(include_local=True)
+    missing = 0   # IDs that matched nothing: the exit status must say so, even if the rest succeed
+    if a.ids:
+        found = []
+        for key in a.ids:
+            try:
+                found.append(find_session(key, chosen))
+            except CrpmError as e:
+                print(f"crpm end-session: {e}", file=sys.stderr)
+                missing += 1
+        chosen = list({s.pid: s for s in found}.values())
+    if a.project:
+        chosen = [s for s in chosen if session_project(cfg, s) == a.project]
+    if a.local_only:
+        chosen = [s for s in chosen if not s.session_id]
+    if a.idle_for:
+        cutoff = time.time() - parse_age(a.idle_for)
+        chosen = [s for s in chosen if s.updated and s.updated <= cutoff]
+    if not chosen:
+        raise CrpmError("no running sessions match")
+
+    kids = children_map()
+    checks = sorted((end_check(cfg, s, kids) for s in chosen), key=lambda i: i["last_active"])
+    row = "  {:36} {:6} {:9} {:5} {:11} {}"
+    print(row.format("SESSION / CONVERSATION ID", "STATUS", "ACTIVE", "JOBS", "UNCOMMITTED", "NAME (PROJECT)"))
+    for c in checks:
+        dirty = "?" if c["dirty"] is None else str(c["dirty"])
+        print(row.format(c["key"], c["status"], fmt_age(c["last_active"]), str(len(c["job_commands"])), dirty,
+                         f"{c['name'] or '-'} ({c['project'] or c['folder']})"))
+        for j in c["job_commands"]:
+            print(f"      job: {j if len(j) < 100 else j[:99] + '…'}")
+    go = [c for c in checks if not c["blocked"] or (a.force and not c["self"])]
+    for c in checks:
+        if c not in go:
+            print(f"skip {c['key']}: {c['blocked']}" + ("" if c["self"] else " (--force ends it anyway)"))
+    if a.dry_run or not go:
+        print(f"would end {len(go)} session(s)" if a.dry_run else "nothing to end")
+        return int(bool(missing)) if a.dry_run else 1
+    if not a.yes:
+        if not sys.stdin.isatty():
+            raise CrpmError("not asking without a terminal: pass -y to confirm")
+        answer = input(f"End {len(go)} session(s)? Transcripts and worktrees are kept. [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            print("nothing ended")
+            return 1
+    rc = int(bool(missing))
+    for r in end_sessions(cfg, [c["handle"] for c in go], force=a.force):
+        print(r["message"], file=sys.stdout if r["ok"] else sys.stderr)
+        rc |= not r["ok"]
+    return rc
+
+
 def cmd_stop_all(cfg: dict, _a) -> int:
     m = Manager(cfg)
     for name in m.tmux.sessions(cfg["session_prefix"]):
@@ -1181,13 +1567,41 @@ def api_status(cfg: dict, user: User, _body: dict) -> dict:
     for r in reconnect_candidates(cfg):
         if r.project in projects and time.time() - r.last_active < RECONNECT_SHOW:
             projects[r.project]["reconnectable"].append(asdict(r))
-    return {"user": user.name, "host": socket.gethostname(), "time": time.time(),
+    cleanup = sum(1 for p in projects.values() for i in p["sessions"] if cleanup_eligible(i)) + \
+        sum(1 for i in other if cleanup_eligible(i))
+    return {"user": user.name, "host": socket.gethostname(), "time": time.time(), "cleanup": cleanup,
             "projects": list(projects.values()), "other_sessions": other}
 
 
 def api_sessions(cfg: dict, _user: User, _body: dict, project: str) -> dict:
     name = web_project(cfg, project)
     return {"project": name, "sessions": project_sessions(cfg, name)}
+
+
+def api_end_check(cfg: dict, _user: User, _body: dict, key: str) -> dict:
+    return end_check(cfg, find_session(key))
+
+
+def api_end_session(cfg: dict, _user: User, body: dict, key: str) -> dict:
+    return {"message": end_session(cfg, find_session(key), force=bool(body.get("force")))}
+
+
+def api_cleanup(cfg: dict, _user: User, _body: dict) -> dict:
+    return {"sessions": cleanup_candidates(cfg)}
+
+
+END_MAX_KEYS = 200
+
+
+def api_end_sessions(cfg: dict, _user: User, body: dict) -> dict:
+    """Clean up's bulk end: never forced, and only sessions still off Remote Control, so anything
+    busy, running jobs, or reconnected since the list was shown is skipped and reported."""
+    keys = body.get("keys")
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys) or not keys:
+        raise CrpmError("keys must be a non-empty list of session IDs")
+    if len(keys) > END_MAX_KEYS:
+        raise CrpmError(f"at most {END_MAX_KEYS} sessions per request ({len(keys)} given)")
+    return {"results": end_sessions(cfg, keys, offline_only=True)}
 
 
 def api_screen(cfg: dict, _user: User, _body: dict, project: str) -> dict:
@@ -1210,11 +1624,9 @@ def api_new_session(cfg: dict, _user: User, body: dict) -> dict:
 
 
 def api_restart_session(cfg: dict, _user: User, body: dict, key: str) -> dict:
-    s = next((s for s in live_sessions(include_local=True) if key in (s.session_id, s.conversation)), None)
-    if not s:
-        raise CrpmError(f"no running session {key}")
+    s = find_session(key)
     if s.status != "idle" and not body.get("force"):
-        raise CrpmError(f"{s.name or key} is {s.status}; wait for it to finish, or force the restart")
+        raise CrpmError(f"{s.name or s.key} is {s.status}; wait for it to finish, or force the restart")
     if is_ancestor(s.pid):
         raise CrpmError("this dashboard runs inside that session; restart it from the CLI")
     return {"message": restart_session(cfg, s)}
@@ -1234,6 +1646,10 @@ WEB_ROUTES = [
     ("POST", r"/api/sessions", api_new_session),
     ("POST", r"/api/sessions/([^/]+)/restart", api_restart_session),
     ("POST", r"/api/sessions/([^/]+)/reconnect", api_reconnect),
+    ("GET", r"/api/sessions/([^/]+)/end", api_end_check),
+    ("POST", r"/api/sessions/([^/]+)/end", api_end_session),
+    ("GET", r"/api/cleanup", api_cleanup),
+    ("POST", r"/api/sessions/end", api_end_sessions),
 ]
 
 PAGE_HEADERS = {
@@ -1307,7 +1723,7 @@ def make_handler(cfg: dict):
             except CrpmError as e:
                 if method == "POST":
                     log.info("web %s: %s %s failed: %s", user.name, method, path, e)
-                self.send_json(400, {"error": str(e)})
+                self.send_json(400, {"error": str(e), **({"code": e.code} if getattr(e, "code", "") else {})})
             except Exception as e:
                 log.exception("web %s %s failed", method, path)
                 self.send_json(500, {"error": f"internal error: {e}"})
@@ -1380,6 +1796,15 @@ def main(argv=None) -> int:
     ss.add_argument("--ids", action="store_true", help="print only session IDs, one per line")
     ss.add_argument("--json", action="store_true", help="print full details as JSON")
     ss.add_argument("--remote", action="store_true", help="only sessions on Remote Control")
+    es = sub.add_parser("end-session", help="stop sessions you're done with; transcripts and worktrees are kept")
+    es.add_argument("ids", nargs="*", metavar="ID", help="session ID (session_..., cse_..., bare) or conversation ID")
+    es.add_argument("--project", help="sessions in this project")
+    es.add_argument("--local-only", action="store_true", help="only sessions not on Remote Control "
+                                                                "(e.g. archived in the app)")
+    es.add_argument("--idle-for", metavar="AGE", help="only sessions with no activity for AGE (90m, 12h, 3d)")
+    es.add_argument("--force", action="store_true", help="also end sessions that are busy or running jobs")
+    es.add_argument("--dry-run", action="store_true", help="only show what would be ended")
+    es.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
     ns = sub.add_parser("new-session", help="start a new Remote Control session in a project")
     ns.add_argument("project", nargs="?", help="project folder name or path (default: the project you're in)")
     ns.add_argument("prompt", nargs="?", help="first message for the session")
@@ -1405,7 +1830,7 @@ def main(argv=None) -> int:
     try:
         return {"status": cmd_status, "attach": cmd_attach, "restart": cmd_restart,
                 "reconnect": cmd_reconnect, "restart-session": cmd_restart_session,
-                "sessions": cmd_sessions, "new-session": cmd_new_session, "stop-all": cmd_stop_all,
+                "sessions": cmd_sessions, "end-session": cmd_end_session, "new-session": cmd_new_session, "stop-all": cmd_stop_all,
                 "web": cmd_web, "web-token": cmd_web_token}[a.cmd](cfg, a)
     except CrpmError as e:
         print(f"crpm {a.cmd}: {e}", file=sys.stderr)
