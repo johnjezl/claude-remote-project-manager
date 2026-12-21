@@ -62,7 +62,7 @@ DEFAULTS = {
     "claude_bin": "claude",
     "spawn_mode": "worktree",    # for git repos
     "non_git": "same-dir",       # "same-dir" | "skip" for folders that are not git repos
-    "auto_trust": False,         # answer the first-run "Trust <folder>?" prompt with y (trusts everything in projects_dir)
+    "auto_trust": False,         # accept the first-run "Trust this folder?" prompt (trusts everything in projects_dir)
     "permission_mode": "",       # e.g. "acceptEdits"; empty = claude default
     "capacity": 0,               # 0 = claude default (32)
     # false = no pre-created session in the main checkout. This also makes remote-control
@@ -161,11 +161,78 @@ class Tmux:
 STATUS_LINE = re.compile(r"^·[^·\s]{1,3}· ([A-Z][a-z]+)", re.M)
 
 
+TRUST_YES = "Yes, I trust this folder"
+
+
+@dataclass
+class TrustPrompt:
+    path: str              # the folder it asks about, without whitespace (it may be wrapped); "" = not found
+    options: list[str]     # menu entries, top to bottom; empty for the older `[y/N]` question
+    selected: int = -1     # index of the highlighted entry; -1 = none found
+
+    def is_for(self, path: str) -> bool:
+        return bool(self.path) and self.path == re.sub(r"\s", "", path)
+
+
+def trust_prompt(screen: str) -> TrustPrompt | None:
+    """The unanswered first-run trust prompt at the bottom of a remote-control screen, if any.
+
+    Older Claude Code asks `Trust <path>? [y/N]`. Newer versions show the path on a boxed
+    `Folder:` line, then a `Trust this folder?` menu with "No, cancel" preselected."""
+    lines = [l.strip() for l in screen.splitlines() if l.strip()]
+    if not lines:
+        return None
+    if m := re.search(r"Trust (/.*)\? \[y/N\]$", lines[-1]):
+        return TrustPrompt(re.sub(r"\s", "", m[1]), [])
+    if "enter to confirm" not in lines[-1].lower() or "Trust this folder?" not in lines:
+        return None
+    ask = len(lines) - 1 - lines[::-1].index("Trust this folder?")
+    options, selected = [], -1
+    for i, line in enumerate(lines[ask + 1:-1]):
+        if line.startswith("❯"):
+            selected = i
+        options.append(line.removeprefix("❯").strip())
+    path = ""
+    for line in reversed(lines[:ask]):  # the path runs from `Folder:` to the end of the box
+        if not line.startswith("│"):
+            break
+        text = line.removeprefix("│").strip()
+        path = text.removeprefix("Folder:") + path
+        if text.startswith("Folder:"):
+            return TrustPrompt(re.sub(r"\s", "", path), options, selected)
+    return TrustPrompt("", options, selected)
+
+
+def answer_trust_prompt(tmux: Tmux, name: str, path: str) -> bool:
+    """Accept the trust prompt on screen, if it is about `path`. In the menu, Enter is only
+    pressed once the screen shows "Yes" highlighted. False = nothing was accepted."""
+    deadline = time.time() + 3
+    moved_from = None
+    while time.time() < deadline:
+        prompt = trust_prompt(tmux.capture(name))
+        if not prompt or not prompt.is_for(path):
+            return False
+        if not prompt.options:
+            tmux.send(name, "y", "Enter")
+            return True
+        if prompt.options.count(TRUST_YES) != 1 or prompt.selected < 0:
+            return False
+        yes = prompt.options.index(TRUST_YES)
+        if prompt.selected == yes:
+            tmux.send(name, "Enter")
+            return True
+        if prompt.selected != moved_from:  # else the last key hasn't been drawn yet
+            tmux.send(name, "Down" if prompt.selected < yes else "Up")
+            moved_from = prompt.selected
+        time.sleep(0.2)
+    return False
+
+
 def screen_state(screen: str) -> str:
     """Current state of a remote-control TUI from its pane text. The pane keeps
     old output, so only the last status line / last non-blank line count."""
     lines = [l for l in screen.splitlines() if l.strip()]
-    if lines and lines[-1].rstrip().endswith(("[y/N]", "[y/N] y")):
+    if trust_prompt(screen) or lines and lines[-1].rstrip().endswith(("[y/N]", "[y/N] y")):
         return "WAITING FOR TRUST PROMPT"
     for line in reversed(lines):
         if m := STATUS_LINE.match(line):
@@ -193,6 +260,7 @@ def session_name(prefix: str, project: str) -> str:
 # --------------------------------------------------------------------------- daemon
 
 TRUST_DELAY = 2.0
+UNKNOWN_SCREEN_AFTER = 120  # seconds on a screen crpm can't read before it logs a warning
 
 
 @dataclass
@@ -210,7 +278,9 @@ class Manager:
     backoff: dict[str, Backoff] = field(default_factory=dict)
     trust_pending: dict[str, float] = field(default_factory=dict)   # name -> give-up deadline
     prompt_seen: dict[str, float] = field(default_factory=dict)     # name -> when prompt first seen
-    trust_hinted: set[str] = field(default_factory=set)
+    trust_hinted: set[str] = field(default_factory=set)             # told the user to answer the prompt
+    unknown_since: dict[str, float] = field(default_factory=dict)   # name -> when its screen became unreadable
+    unknown_warned: set[str] = field(default_factory=set)
     committed: set[Path] = field(default_factory=set)     # git repos known to have a commit
     deferred: dict[str, str] = field(default_factory=dict)  # name -> command it will restart with
     registry: dict = field(default_factory=dict)          # the session registry (load_registry)
@@ -295,10 +365,16 @@ class Manager:
         ok = self.tmux.new_session(name, str(path), cmd,
                                    {"@crpm_path": str(path), "@crpm_mode": mode, "@crpm_cmd": cmd})
         bo.started_at = time.time()
+        self.forget_screen(name)
         if ok and self.cfg["auto_trust"]:
             self.trust_pending[name] = time.time() + 120
         if not ok:
             self.note_failure(name)
+
+    def forget_screen(self, name: str) -> None:
+        self.trust_hinted.discard(name)
+        self.unknown_since.pop(name, None)
+        self.unknown_warned.discard(name)
 
     def note_failure(self, name: str) -> None:
         bo = self.backoff.setdefault(name, Backoff())
@@ -322,6 +398,7 @@ class Manager:
         self.trust_pending.pop(name, None)
         self.prompt_seen.pop(name, None)
         self.deferred.pop(name, None)
+        self.forget_screen(name)
 
     def record_exit(self, name: str, info: dict) -> None:
         """Log why a server exited (exit status + last screen), then clear its dead pane."""
@@ -349,28 +426,56 @@ class Manager:
         self.tmux.kill(name)
 
     def handle_trust_prompts(self, running: dict[str, dict]) -> None:
-        """Answer `Trust <path>? [y/N]` with y. Claude rejects answers that arrive
+        """Accept the first-run trust prompt. Claude rejects answers that arrive
         too quickly after the question, so wait TRUST_DELAY after first seeing the
         prompt, and keep answering until the session reports Connected."""
         now = time.time()
         for name, deadline in list(self.trust_pending.items()):
             if name not in running or now > deadline:
                 if name in running:
-                    log.warning("%s: gave up waiting for trust prompt / connection", name)
+                    if screen_state(self.tmux.capture(name)) == "WAITING FOR TRUST PROMPT":
+                        self.trust_hinted.add(name)  # retrying won't help; leave it to the user
+                        log.warning("%s: could not answer its trust prompt; run `crpm attach %s` and answer it",
+                                    name, Path(running[name]["path"]).name)
+                    else:
+                        log.warning("%s: gave up waiting for trust prompt / connection", name)
                 self.trust_pending.pop(name, None)
                 self.prompt_seen.pop(name, None)
                 continue
             screen = self.tmux.capture(name)
             path = running[name]["path"]
-            if re.search(rf"Trust {re.escape(path)}\? \[y/N\]\s*$", screen):
+            prompt = trust_prompt(screen)
+            if prompt and prompt.is_for(path):
                 seen = self.prompt_seen.setdefault(name, now)
-                if now - seen >= TRUST_DELAY:
+                if now - seen >= TRUST_DELAY and answer_trust_prompt(self.tmux, name, path):
                     log.info("auto-trusting %s", path)
-                    self.tmux.send(name, "y", "Enter")
-                    self.prompt_seen[name] = now + 2  # don't re-answer before it redraws
+                    self.prompt_seen[name] = time.time() + 2  # don't re-answer before it redraws
             elif screen_state(screen) in ("connected", "ready"):
                 self.trust_pending.pop(name, None)
                 self.prompt_seen.pop(name, None)
+
+    def check_screen(self, name: str, project: str) -> None:
+        """Notice a server waiting on a trust prompt, or stuck on a screen crpm can't read."""
+        screen = self.tmux.capture(name)
+        state = screen_state(screen)
+        if state == "WAITING FOR TRUST PROMPT" and name not in self.trust_pending \
+                and name not in self.trust_hinted:
+            if self.cfg["auto_trust"]:
+                self.trust_pending[name] = time.time() + 120
+            else:
+                self.trust_hinted.add(name)
+                log.info("%s is waiting for you to trust it: run `crpm attach %s` and answer its prompt",
+                         name, project)
+        if state != "starting/unknown":
+            self.unknown_since.pop(name, None)
+            self.unknown_warned.discard(name)
+        elif time.time() - self.unknown_since.setdefault(name, time.time()) >= UNKNOWN_SCREEN_AFTER \
+                and name not in self.unknown_warned:
+            self.unknown_warned.add(name)
+            last = next((l.strip() for l in reversed(screen.splitlines()) if l.strip()), "(blank)")
+            log.warning("%s has shown a screen crpm doesn't recognize for %ds; it may be waiting for an "
+                        "answer: run `crpm attach %s`. Last line: %s",
+                        name, UNKNOWN_SCREEN_AFTER, project, last)
 
     # ---- loop
     def reconcile(self) -> None:
@@ -412,13 +517,7 @@ class Manager:
             if cur is None:
                 self.start(name, path, mode)
             else:
-                if name not in self.trust_pending and "[y/N]" in self.tmux.capture(name)[-300:]:
-                    if self.cfg["auto_trust"]:
-                        self.trust_pending[name] = time.time() + 120
-                    elif name not in self.trust_hinted:
-                        self.trust_hinted.add(name)
-                        log.info("%s is waiting for you to trust it: run `crpm attach %s` and answer y",
-                                 name, path.name)
+                self.check_screen(name, path.name)
                 bo = self.backoff.get(name)
                 if bo and bo.failures and time.time() - bo.started_at > 120:
                     bo.failures = 0  # stable again
@@ -542,14 +641,16 @@ def restart_project(cfg: dict, project: str) -> str:
 
 
 def trust_project(cfg: dict, project: str) -> str:
-    """Answer a project server's first-run `Trust <folder>? [y/N]` prompt with y."""
+    """Accept a project server's first-run trust prompt."""
     t, name = Tmux(cfg["tmux_socket"]), resolve(cfg, project)
-    if not t.has(name) or t.is_dead(name):
+    info = t.sessions(cfg["session_prefix"]).get(name)
+    if not info or info["dead"]:
         raise CrpmError(f"no server {name} is running")
     if screen_state(t.capture(name)) != "WAITING FOR TRUST PROMPT":
         raise CrpmError(f"{name} is not waiting for a trust prompt")
-    t.send(name, "y", "Enter")
-    return f"answered y; {name} should connect in a few seconds"
+    if not answer_trust_prompt(t, name, info["path"]):
+        raise CrpmError(f"could not answer {name}'s prompt; answer it with `crpm attach {project}`")
+    return f"trusted {info['path']}; {name} should connect in a few seconds"
 
 
 def tail_lines(text: str, n: int) -> str:
