@@ -59,6 +59,7 @@ textarea { resize: vertical; min-height: 96px; }
 input:focus, textarea:focus, select:focus, button:focus-visible, summary:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px;
 }
+[hidden] { display: none !important; }   /* or any display: below, e.g. button's, would win over it */
 button, .btn {
   font: inherit; font-size: 14px; font-weight: 550; cursor: pointer; text-decoration: none;
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -592,14 +593,21 @@ $("clGo").onclick = async () => {
       return;
     }
     const failed = results.filter((r) => !r.ok);
-    $("clResult").replaceChildren(h("div", { class: failed.length ? "result err" : "result",
-      text: `Ended ${results.length - failed.length} of ${results.length}.` +
-        (failed.length ? "\n" + failed.map((r) => r.message).join("\n") : "") }));
+    const summary = `Ended ${results.length - failed.length} of ${results.length}.`;
+    // Stay open only to show what wasn't ended; if it was closed meanwhile, a toast has to say it
+    if (!failed.length || !$("cleanDlg").open) {
+      $("cleanDlg").close();
+      toast([summary, ...failed.map((r) => r.message)].join("\n"), failed.length > 0);
+      refresh();
+      return;
+    }
+    $("clResult").replaceChildren(h("div", { class: "result err",
+      text: [summary, ...failed.map((r) => r.message)].join("\n") }));
     $("clGo").hidden = true;
     cleanRows.forEach((r) => { r.box.disabled = true; });
     refresh();
   } catch (e) {
-    if (gen !== cleanGen) { if (token) toast(e.message, true); return; }
+    if (gen !== cleanGen || !$("cleanDlg").open) { if (token) toast(e.message, true); return; }
     $("clResult").replaceChildren(h("div", { class: "result err", text: e.message }));
     cleanCount();
   }
