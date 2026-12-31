@@ -110,6 +110,22 @@ Claude in your projects. To reach it from your phone or laptop, use one of these
 
 * **Tailscale** (HTTPS, only your tailnet's devices can reach it):
   `tailscale serve --bg 8765`, then open `https://<this machine>.<tailnet>.ts.net/#token=…`
+
+  That puts the dashboard on the default HTTPS port (443) at the root path, and a machine has only
+  one of those. If another app already uses it (T3 Code's `--tailscale-serve`, for one, takes
+  443), the later `tailscale serve` replaces the earlier one. Give crpm its own HTTPS port instead:
+
+  ```bash
+  tailscale serve --bg --https=10000 8765   # then https://<this machine>.<tailnet>.ts.net:10000/#token=…
+  tailscale serve status                    # what's on which port
+  ```
+
+  `tailscale serve` only allows HTTPS on 443, 8443 and 10000. A port is unusable when something
+  else on the machine already listens on it on all interfaces (LXD's API takes 8443, for one):
+  you get that program's certificate instead of crpm. Check with `ss -ltnp | grep 8443`. A
+  separate path (`--set-path /crpm`) won't work: the dashboard expects to be served at `/`.
+  If crpm's entry disappears after another app restarts, that app rewrote the serve config:
+  run the command again.
 * **SSH tunnel**: `ssh -L 8765:localhost:8765 <this machine>`, then <http://localhost:8765>
 
 `web_listen` in the config changes the address; listening anywhere but loopback logs a warning.
